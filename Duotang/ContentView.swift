@@ -16,6 +16,9 @@ struct ContentView: View {
     @StateObject private var store = DrawingStore()
     @State private var mode: NoteMode = .handwriting
     @State private var boxSelect = false
+    @State private var isErasing = false
+    @AppStorage("inkColor") private var colorIndex = 0
+    @StateObject private var canvasController = CanvasController()
 
     var body: some View {
         NavigationStack {
@@ -44,8 +47,15 @@ struct ContentView: View {
     private var content: some View {
         switch mode {
         case .handwriting:
-            ScrollingCanvas(drawing: $store.drawing, boxSelect: boxSelect)
+            ScrollingCanvas(drawing: $store.drawing,
+                            boxSelect: boxSelect,
+                            isErasing: $isErasing,
+                            inkColor: PenBar.colors[min(colorIndex, PenBar.colors.count - 1)],
+                            controller: canvasController)
                 .ignoresSafeArea(edges: .bottom)
+                .overlay(alignment: .bottom) {
+                    PenBar(isErasing: $isErasing, colorIndex: $colorIndex, controller: canvasController)
+                }
         case .latex:
             LaTeXView(store: store)
         case .pdf:
@@ -97,4 +107,8 @@ struct ContentView: View {
             }
         }
     }
+}
+
+#Preview {
+    ContentView()
 }

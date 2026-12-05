@@ -84,7 +84,15 @@ enum PDFBuilder {
             label.frame = CGRect(origin: .zero, size: size)
             label.setNeedsLayout()
             label.layoutIfNeeded()
-            return (size, { label.draw(label.bounds) })
+            return (size, {
+                // SwiftMath draws upside down outside its own view, so flip it back.
+                guard let cg = UIGraphicsGetCurrentContext() else { return }
+                cg.saveGState()
+                cg.translateBy(x: 0, y: size.height)
+                cg.scaleBy(x: 1, y: -1)
+                label.draw(label.bounds)
+                cg.restoreGState()
+            })
         }
 
         let text = NSAttributedString(string: latex, attributes: [

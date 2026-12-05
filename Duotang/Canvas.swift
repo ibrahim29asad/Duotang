@@ -149,6 +149,9 @@ final class NotebookCanvas: PKCanvasView {
 struct ScrollingCanvas: UIViewRepresentable {
     @Binding var drawing: PKDrawing
     var boxSelect: Bool
+    @Binding var isErasing: Bool
+    var inkColor: UIColor
+    var controller: CanvasController
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -170,14 +173,13 @@ struct ScrollingCanvas: UIViewRepresentable {
             coordinator?.parent.drawing = newDrawing
         }
 
-        // Apple's pen / pencil / marker / eraser / lasso palette.
-        // The lasso is the free-form selection, and moving with it works with the LaTeX/PDF too.
-        let picker = PKToolPicker()
-        picker.setVisible(true, forFirstResponder: canvas)
-        picker.addObserver(canvas)
-        context.coordinator.toolPicker = picker   // must keep a strong reference
-        DispatchQueue.main.async { canvas.becomeFirstResponder() }
+        // Apple Pencil double-tap: switch between pen and eraser.
+        let pencil = UIPencilInteraction()
+        pencil.delegate = context.coordinator
+        canvas.addInteraction(pencil)
 
+        controller.canvas = canvas
+        DispatchQueue.main.async { canvas.becomeFirstResponder() }   // keeps undo working
         return canvas
     }
 
@@ -189,19 +191,30 @@ struct ScrollingCanvas: UIViewRepresentable {
             canvas.clearSelection()
             canvas.drawing = drawing
         }
+        canvas.tool = isErasing ? PKEraserTool(.bitmap) : PKInkingTool(.pen, color: inkColor)
         canvas.isBoxSelecting = boxSelect
         canvas.growIfNeeded()
     }
 
-    final class Coordinator: NSObject, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
         var parent: ScrollingCanvas
-        var toolPicker: PKToolPicker?
 
         init(_ parent: ScrollingCanvas) { self.parent = parent }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             parent.drawing = canvasView.drawing
             (canvasView as? NotebookCanvas)?.growIfNeeded()
+        }
+
+        // iPadOS 17.5 and later
+        @available(iOS 17.5, *)
+        func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+            parent.isErasing.toggle()
+        }
+
+        // iPadOS 17.0 – 17.4
+        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+            parent.isErasing.toggle()
         }
     }
 }

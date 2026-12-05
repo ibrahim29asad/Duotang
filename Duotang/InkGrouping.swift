@@ -32,9 +32,11 @@ enum InkGrouping {
 
         // Typical symbol size, used to decide what counts as "close".
         let sizes = rects.map { max($0.width, $0.height) }.sorted()
-        let typical = max(sizes[sizes.count / 2], 10)
-        let gapX = typical * 0.6      // horizontal gap that still counts as one expression
-        let gapY = typical * 0.35     // vertical gap (fractions, sub/superscripts)
+        // Size of a normal symbol. The upper quartile, so dots, subscripts and the
+        // bars of "=" don't drag it down.
+        let typical = max(sizes[(sizes.count * 3) / 4], 10)
+        let gapX = typical * 2.0      // horizontal gap that still counts as one expression
+        let gapY = typical * 0.5      // vertical gap: limits under Σ, fractions, dots on i and j
 
         // Union-find: join strokes whose padded bounding boxes overlap.
         var parent = Array(0..<n)
