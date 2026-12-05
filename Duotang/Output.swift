@@ -1,0 +1,185 @@
+import UIKit
+import SwiftUI
+import PDFKit
+import SwiftMath   // Swift Package: https://github.com/mgriebling/SwiftMath
+
+// MARK: - LaTeX source
+
+enum LaTeXDocument {
+    /// One display equation per handwritten row; expressions side by side in a row are
+    /// separated by \qquad. Compiles with pdflatex / Overleaf.
+    static func source(rows: [[MathBlock]]) -> String {
+        let body = rows.map { row in
+            "\\[\n  " + row.map(\.latex).joined(separator: " \\qquad ") + "\n\\]"
+        }.joined(separator: "\n\n")
+
+        return """
+        \\documentclass{article}
+        \\usepackage{amsmath,amssymb}
+        \\begin{document}
+
+        \(body)
+
+        \\end{document}
+
+        """
+    }
+}
+
+// MARK: - PDF (rendered on the iPad, no TeX installation needed)
+
+enum PDFBuilder {
+    static let page = CGRect(x: 0, y: 0, width: 612, height: 792)   // US Letter
+    static let margin: CGFloat = 54
+    static let fontSize: CGFloat = 20
+
+    static func render(rows: [[MathBlock]]) -> Data {
+        UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
+            ctx.beginPage()
+            let maxX = page.width - margin
+            var y = margin
+
+            for row in rows {
+                var x = margin
+                var lineHeight: CGFloat = 0
+
+                for block in row {
+                    let item = drawable(for: block.latex)
+
+                    // Wrap if the row is wider than the page.
+                    if x > margin && x + item.size.width > maxX {
+                        y += lineHeight + 12; x = margin; lineHeight = 0
+                    }
+                    if y + item.size.height > page.height - margin {
+                        ctx.beginPage(); y = margin
+                    }
+
+                    let cg = ctx.cgContext
+                    cg.saveGState()
+                    cg.translateBy(x: x, y: y)
+                    item.draw()
+                    cg.restoreGState()
+
+                    x += item.size.width + 28
+                    lineHeight = max(lineHeight, item.size.height)
+                }
+                y += lineHeight + 22
+            }
+        }
+    }
+
+    /// The PDF always gets built: LaTeX the renderer can't parse is shown as red source text
+    /// instead of failing.
+    private static func drawable(for latex: String) -> (size: CGSize, draw: () -> Void) {
+        let label = MTMathUILabel()
+        label.latex = latex
+        label.fontSize = fontSize
+        label.labelMode = .display
+        label.textAlignment = .left
+        label.textColor = .black
+
+        if label.error == nil {
+            let size = label.sizeThatFits(CGSize(width: page.width - 2 * margin,
+                                                 height: .greatestFiniteMagnitude))
+            label.frame = CGRect(origin: .zero, size: size)
+            label.setNeedsLayout()
+            label.layoutIfNeeded()
+            return (size, { label.draw(label.bounds) })
+        }
+
+        let text = NSAttributedString(string: latex, attributes: [
+            .font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: UIColor.systemRed,
+        ])
+        let size = text.boundingRect(with: CGSize(width: page.width - 2 * margin, height: .greatestFiniteMagnitude),
+                                     options: .usesLineFragmentOrigin, context: nil).integral.size
+        return (size, { text.draw(with: CGRect(origin: .zero, size: size),
+                                  options: .usesLineFragmentOrigin, context: nil) })
+    }
+}
+
+struct PDFPreview: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.backgroundColor = .secondarySystemBackground
+        return view
+    }
+
+    func updateUIView(_ view: PDFView, context: Context) {
+        guard context.coordinator.shown != data else { return }
+        context.coordinator.shown = data
+        view.document = PDFDocument(data: data)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var shown: Data? }
+}
+
+// MARK: - LaTeX screen
+
+struct LaTeXView: View {
+    @ObservedObject var store: DrawingStore
+
+    var body: some View {
+        if store.rows.isEmpty {
+            ContentUnavailableView("Nothing to show yet",
+                                   systemImage: "function",
+                                   description: Text("Write something in Handwriting mode."))
+        } else {
+            List {
+                Section("Expressions — edit to fix a misread") {
+                    ForEach(store.rows.flatMap { $0 }) { block in
+                        BlockRow(block: block) { store.setLatex($0, for: block) }
+                    }
+                }
+                Section("Document") {
+                    Text(store.latexSource)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+private struct BlockRow: View {
+    let block: MathBlock
+    let commit: (String) -> Void
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            MathLabel(latex: block.latex)
+            TextField("LaTeX", text: $text)
+                .font(.system(.body, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit { if text != block.latex { commit(text) } }
+        }
+        .padding(.vertical, 4)
+        .onAppear { text = block.latex }
+        .onChange(of: block.latex) { _, new in text = new }
+    }
+}
+
+private struct MathLabel: UIViewRepresentable {
+    let latex: String
+
+    func makeUIView(context: Context) -> MTMathUILabel {
+        let label = MTMathUILabel()
+        label.fontSize = 22
+        label.labelMode = .display
+        label.textAlignment = .left
+        label.textColor = .label
+        label.setContentHuggingPriority(.required, for: .vertical)
+        return label
+    }
+
+    func updateUIView(_ label: MTMathUILabel, context: Context) {
+        label.latex = latex
+    }
+}

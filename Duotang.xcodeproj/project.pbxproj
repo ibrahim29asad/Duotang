@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		0F15428430C3E26800624E59 /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = 0F15428330C3E26800624E59 /* SwiftMath */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		0F15426830C3D41D00624E59 /* Duotang.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Duotang.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -23,6 +27,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0F15428430C3E26800624E59 /* SwiftMath in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -65,6 +70,7 @@
 			);
 			name = Duotang;
 			packageProductDependencies = (
+				0F15428330C3E26800624E59 /* SwiftMath */,
 			);
 			productName = Duotang;
 			productReference = 0F15426830C3D41D00624E59 /* Duotang.app */;
@@ -94,6 +100,9 @@
 			);
 			mainGroup = 0F15425F30C3D41D00624E59;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0F15428230C3E26800624E59 /* XCRemoteSwiftPackageReference "SwiftMath" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 0F15426930C3D41D00624E59 /* Products */;
 			projectDirPath = "";
@@ -332,6 +341,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		0F15428230C3E26800624E59 /* XCRemoteSwiftPackageReference "SwiftMath" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mgriebling/SwiftMath";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.8.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		0F15428330C3E26800624E59 /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0F15428230C3E26800624E59 /* XCRemoteSwiftPackageReference "SwiftMath" */;
+			productName = SwiftMath;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 0F15426030C3D41D00624E59 /* Project object */;
 }
