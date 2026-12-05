@@ -14,11 +14,21 @@ enum NoteMode: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @StateObject private var store = DrawingStore()
+    @StateObject private var canvasController = CanvasController()
+
     @State private var mode: NoteMode = .handwriting
     @State private var boxSelect = false
-    @State private var isErasing = false
-    @AppStorage("inkColor") private var colorIndex = 0
-    @StateObject private var canvasController = CanvasController()
+    @State private var tool: InkTool = .pen
+    @State private var focusedText: UUID?
+    @State private var confirmClear = false
+    @State private var barDrag: CGSize = .zero
+
+    @AppStorage("penColor2") private var penColorIndex = 1         // White
+    @AppStorage("annotColor") private var annotColorIndex = 1      // Red
+    @AppStorage("penEraserWhole") private var penEraserWhole = false
+    @AppStorage("annotEraserWhole") private var annotEraserWhole = true
+    @AppStorage("paperDark") private var paperDark = true
+    @AppStorage("barEdge") private var barEdgeRaw = BarEdge.bottom.rawValue
 
     var body: some View {
         NavigationStack {
@@ -40,6 +50,11 @@ struct ContentView: View {
                         Task { await store.compile() }
                     }
                 }
+                .confirmationDialog("Clear the whole page?", isPresented: $confirmClear, titleVisibility: .visible) {
+                    Button("Clear page", role: .destructive) { store.clearPage() }
+                } message: {
+                    Text("This removes all handwriting, annotations and text boxes.")
+                }
         }
     }
 
@@ -47,19 +62,31 @@ struct ContentView: View {
     private var content: some View {
         switch mode {
         case .handwriting:
-            ScrollingCanvas(drawing: $store.drawing,
-                            boxSelect: boxSelect,
-                            isErasing: $isErasing,
-                            inkColor: PenBar.colors[min(colorIndex, PenBar.colors.count - 1)],
-                            controller: canvasController)
-                .ignoresSafeArea(edges: .bottom)
-                .overlay(alignment: .bottom) {
-                    PenBar(isErasing: $isErasing, colorIndex: $colorIndex, controller: canvasController)
-                }
+            ZStack {
+                ScrollingCanvas(drawing: $store.drawing,
+                                annotations: $store.annotations,
+                                textBoxes: $store.textBoxes,
+                                tool: $tool,
+                                boxSelect: boxSelect,
+                                penColorIndex: penColorIndex,
+                                annotColorIndex: annotColorIndex,
+                                penEraserWhole: penEraserWhole,
+                                annotEraserWhole: annotEraserWhole,
+                                paperDark: paperDark,
+                                pageWidth: store.pageWidth,
+                                controller: canvasController,
+                                onTextFocus: { id in
+                                    focusedText = id
+                                    if id == nil { store.removeEmptyTextBoxes() }
+                                })
+                    .ignoresSafeArea(edges: .bottom)
+
+                penBar
+            }
         case .latex:
             LaTeXView(store: store)
         case .pdf:
-            if let data = store.pdfData, !store.rows.isEmpty {
+            if let data = store.pdfData, !store.rows.isEmpty || store.hasText {
                 PDFPreview(data: data)
             } else {
                 ContentUnavailableView("Nothing to show yet",
@@ -67,6 +94,49 @@ struct ContentView: View {
                                        description: Text("Write something in Handwriting mode."))
             }
         }
+    }
+
+    /// The tool bar, snapped to whichever edge it was last dragged to.
+    private var penBar: some View {
+        GeometryReader { geo in
+            let edge = BarEdge(rawValue: barEdgeRaw) ?? .bottom
+            PenBar(tool: $tool,
+                   penColorIndex: $penColorIndex,
+                   annotColorIndex: $annotColorIndex,
+                   penEraserWhole: $penEraserWhole,
+                   annotEraserWhole: $annotEraserWhole,
+                   vertical: edge.isVertical,
+                   controller: canvasController,
+                   onColorPicked: { i in
+                       // Recolour the text box you're typing in.
+                       if let id = focusedText, let k = store.textBoxes.firstIndex(where: { $0.id == id }) {
+                           store.textBoxes[k].colorIndex = i
+                       }
+                   },
+                   onDrag: { barDrag = $0 },
+                   onDragEnd: { translation in
+                       let start = edge.anchor(in: geo.size)
+                       let end = CGPoint(x: start.x + translation.width, y: start.y + translation.height)
+                       withAnimation(.spring(duration: 0.35)) {
+                           barEdgeRaw = BarEdge.nearest(to: end, in: geo.size).rawValue
+                           barDrag = .zero
+                       }
+                   })
+                .fixedSize()
+                .offset(barDrag)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge.alignment)
+                .padding(16)
+        }
+    }
+
+    /// Builds the handwriting PDF (ink, text, annotations) and opens the share sheet.
+    private func shareHandwriting() {
+        let data = HandwritingPDF.render(drawing: store.drawing,
+                                         annotations: store.annotations,
+                                         texts: store.textBoxes,
+                                         pageWidth: store.pageWidth,
+                                         paperDark: paperDark)
+        ShareSheet.share(data, named: "Notebook.pdf")
     }
 
     @ToolbarContentBuilder
@@ -93,16 +163,30 @@ struct ContentView: View {
                     Label("Convert", systemImage: "function")
                 }
 
+                Button(action: shareHandwriting) {
+                    Label("Export handwriting as PDF", systemImage: "square.and.arrow.up")
+                }
+
+                Menu {
+                    Toggle("Dark paper", isOn: $paperDark)
+                } label: {
+                    Label("Paper", systemImage: "doc.richtext")
+                }
+
                 Button("Clear", role: .destructive) {
-                    store.drawing = PKDrawing()
+                    confirmClear = true
                 }
             case .latex:
                 if let url = store.texURL {
-                    ShareLink(item: url) { Label("Export .tex", systemImage: "square.and.arrow.up") }
+                    Button { ShareSheet.present(url) } label: {
+                        Label("Export .tex", systemImage: "square.and.arrow.up")
+                    }
                 }
             case .pdf:
                 if let url = store.pdfURL {
-                    ShareLink(item: url) { Label("Export PDF", systemImage: "square.and.arrow.up") }
+                    Button { ShareSheet.present(url) } label: {
+                        Label("Export PDF", systemImage: "square.and.arrow.up")
+                    }
                 }
             }
         }

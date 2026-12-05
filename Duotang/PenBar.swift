@@ -2,7 +2,7 @@ import SwiftUI
 import PencilKit
 import Combine
 
-/// Lets the SwiftUI bar reach the canvas for undo / redo.
+/// Lets the SwiftUI side reach the canvas for undo / redo.
 @MainActor
 final class CanvasController: ObservableObject {
     weak var canvas: PKCanvasView?
@@ -10,60 +10,212 @@ final class CanvasController: ObservableObject {
     func redo() { canvas?.undoManager?.redo() }
 }
 
-/// Bottom bar: undo, redo, pen, eraser, colours.
-struct PenBar: View {
-    @Binding var isErasing: Bool
-    @Binding var colorIndex: Int
-    let controller: CanvasController
+extension UIColor {
+    convenience init(hex: UInt32) {
+        self.init(red: CGFloat((hex >> 16) & 0xFF) / 255,
+                  green: CGFloat((hex >> 8) & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255,
+                  alpha: 1)
+    }
+}
 
-    /// Ink colours. Black shows as white in dark mode (PencilKit does that automatically).
-    static let colors: [UIColor] = [.black, .systemBlue, .systemGreen, .systemYellow, .systemRed, .systemPurple]
+/// Which side of the screen the bar sits on.
+enum BarEdge: String {
+    case top, bottom, leading, trailing
+
+    var isVertical: Bool { self == .leading || self == .trailing }
+
+    var alignment: Alignment {
+        switch self {
+        case .top: return .top
+        case .bottom: return .bottom
+        case .leading: return .leading
+        case .trailing: return .trailing
+        }
+    }
+
+    /// Roughly where the bar's centre is when it sits on this edge.
+    func anchor(in size: CGSize) -> CGPoint {
+        switch self {
+        case .top: return CGPoint(x: size.width / 2, y: 40)
+        case .bottom: return CGPoint(x: size.width / 2, y: size.height - 40)
+        case .leading: return CGPoint(x: 40, y: size.height / 2)
+        case .trailing: return CGPoint(x: size.width - 40, y: size.height / 2)
+        }
+    }
+
+    static func nearest(to p: CGPoint, in size: CGSize) -> BarEdge {
+        let distances: [(BarEdge, CGFloat)] = [
+            (.top, p.y), (.bottom, size.height - p.y),
+            (.leading, p.x), (.trailing, size.width - p.x),
+        ]
+        return distances.min { $0.1 < $1.1 }!.0
+    }
+}
+
+/// The tool bar: grip, undo/redo, pen + eraser, annotation pen + eraser, text, lasso, colours.
+struct PenBar: View {
+    @Binding var tool: InkTool
+    @Binding var penColorIndex: Int
+    @Binding var annotColorIndex: Int
+    @Binding var penEraserWhole: Bool
+    @Binding var annotEraserWhole: Bool
+    var vertical: Bool
+    let controller: CanvasController
+    var onColorPicked: (Int) -> Void
+    var onDrag: (CGSize) -> Void
+    var onDragEnd: (CGSize) -> Void
+
+    static let nyuPurple = UIColor(hex: 0x57068C)
+
+    /// Main pen (and text) colours.
+    static let colors: [UIColor] = [
+        UIColor(hex: 0x000000),   // Black
+        UIColor(hex: 0xFFFFFF),   // White
+        UIColor(hex: 0x8E8E93),   // Grey
+        nyuPurple,                // NYU purple
+        UIColor(hex: 0xD6001C),   // University of Calgary red
+        UIColor(hex: 0x2763fb),   // Blue
+        UIColor(hex: 0x449f21),   // Green
+        UIColor(hex: 0xff53d1),   // Pink
+    ]
+    static let names = ["Black", "White", "Grey", "NYU purple", "Calgary red", "Blue", "Green", "Pink"]
+
+    /// Annotation pen colours (the model never reads these).
+    static let annotationColors: [UIColor] = [
+        UIColor(hex: 0x007AFF),   // Blue
+        UIColor(hex: 0xFF3B30),   // Red
+    ]
+    static let annotationNames = ["Blue", "Red"]
+
+    static func color(_ i: Int) -> UIColor { colors[min(max(i, 0), colors.count - 1)] }
+    static func annotationColor(_ i: Int) -> UIColor {
+        annotationColors[min(max(i, 0), annotationColors.count - 1)]
+    }
 
     var body: some View {
-        HStack(spacing: 16) {
-            Button { controller.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-            Button { controller.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            grip
 
-            Divider().frame(height: 28)
+            iconButton("arrow.uturn.backward", label: "Undo") { controller.undo() }
+            iconButton("arrow.uturn.forward", label: "Redo") { controller.redo() }
 
-            tool("pencil.tip", label: "Pen", active: !isErasing) { isErasing = false }
-            tool("eraser", label: "Eraser", active: isErasing) { isErasing = true }
+            separator
 
-            Divider().frame(height: 28)
+            toolButton(.pen, symbol: "pencil.tip", badge: nil, label: "Pen")
+            eraserButton(.penEraser, whole: $penEraserWhole, badge: nil, label: "Pen eraser")
+            toolButton(.annotate, symbol: "pencil.tip.crop.circle", badge: nil, label: "Annotation pen")
+            eraserButton(.annotateEraser, whole: $annotEraserWhole, badge: "pencil.tip.crop.circle",
+                         label: "Annotation eraser")
+            toolButton(.text, symbol: "textformat", badge: nil, label: "Text box")
+            toolButton(.lasso, symbol: "lasso", badge: nil, label: "Lasso")
+            toolButton(.hand, symbol: "hand.point.up.left", badge: nil, label: "Scroll with Pencil")
 
-            ForEach(Self.colors.indices, id: \.self) { i in
-                Button {
-                    colorIndex = i
-                    isErasing = false
-                } label: {
-                    Circle()
-                        .fill(i == 0 ? Color.primary : Color(uiColor: Self.colors[i]))
-                        .frame(width: 26, height: 26)
-                        .overlay(
-                            Circle()
-                                .stroke(Color.accentColor, lineWidth: 3)
-                                .padding(-5)
-                                .opacity(i == colorIndex && !isErasing ? 1 : 0)
-                        )
+            separator
+
+            if tool.isAnnotate {
+                ForEach(Self.annotationColors.indices, id: \.self) { i in
+                    swatch(Self.annotationColors[i], selected: i == annotColorIndex, name: Self.annotationNames[i]) {
+                        annotColorIndex = i
+                        tool = .annotate
+                    }
                 }
-                .accessibilityLabel("Colour \(i + 1)")
+            } else {
+                ForEach(Self.colors.indices, id: \.self) { i in
+                    swatch(Self.colors[i], selected: i == penColorIndex, name: Self.names[i]) {
+                        penColorIndex = i
+                        if tool == .penEraser || tool == .lasso || tool == .hand { tool = .pen }
+                        onColorPicked(i)
+                    }
+                }
             }
         }
         .font(.title3)
         .buttonStyle(.plain)
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-        .background(.regularMaterial, in: Capsule())
+        .padding(vertical ? 10 : 12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .shadow(radius: 6, y: 2)
-        .padding(.bottom, 24)
     }
 
-    private func tool(_ symbol: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    // MARK: Pieces
+
+    /// Drag this to move the bar; it snaps to the nearest side when you let go.
+    private var grip: some View {
+        Image(systemName: "line.3.horizontal")
+            .rotationEffect(.degrees(vertical ? 90 : 0))
+            .foregroundStyle(.secondary)
+            .frame(width: 32, height: 32)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(coordinateSpace: .global)
+                    .onChanged { onDrag($0.translation) }
+                    .onEnded { onDragEnd($0.translation) }
+            )
+            .accessibilityLabel("Move tool bar")
+    }
+
+    private var separator: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.4))
+            .frame(width: vertical ? 26 : 1, height: vertical ? 1 : 26)
+    }
+
+    private func iconButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .frame(width: 40, height: 40)
-                .background(active ? Color.accentColor.opacity(0.25) : .clear, in: Circle())
+            Image(systemName: symbol).frame(width: 36, height: 36)
         }
         .accessibilityLabel(label)
+    }
+
+    private func toolIcon(_ symbol: String, active: Bool, badge: String?) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            Image(systemName: symbol)
+            if let badge {
+                Image(systemName: badge)
+                    .font(.system(size: 10, weight: .bold))
+                    .offset(x: 6, y: 4)
+            }
+        }
+        .frame(width: 38, height: 38)
+        .background(active ? Color.accentColor.opacity(0.3) : .clear, in: Circle())
+    }
+
+    private func toolButton(_ t: InkTool, symbol: String, badge: String?, label: String) -> some View {
+        Button { tool = t } label: { toolIcon(symbol, active: tool == t, badge: badge) }
+            .accessibilityLabel(label)
+    }
+
+    /// Tap: pick this eraser. Long-press: choose partial or whole-stroke erasing.
+    private func eraserButton(_ t: InkTool, whole: Binding<Bool>, badge: String?, label: String) -> some View {
+        Menu {
+            Picker("Eraser mode", selection: whole) {
+                Label("Partial (rub out)", systemImage: "eraser").tag(false)
+                Label("Whole stroke", systemImage: "eraser.fill").tag(true)
+            }
+        } label: {
+            toolIcon(whole.wrappedValue ? "eraser.fill" : "eraser", active: tool == t, badge: badge)
+        } primaryAction: {
+            tool = t
+        }
+        .menuIndicator(.hidden)
+        .accessibilityLabel(label)
+    }
+
+    private func swatch(_ ui: UIColor, selected: Bool, name: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Circle()
+                .fill(Color(uiColor: ui))
+                .frame(width: 24, height: 24)
+                .overlay(Circle().stroke(Color.gray.opacity(0.6), lineWidth: 1))
+                .overlay(
+                    Circle()
+                        .stroke(Color.accentColor, lineWidth: 3)
+                        .padding(-5)
+                        .opacity(selected ? 1 : 0)
+                )
+                .frame(width: 30, height: 30)
+        }
+        .accessibilityLabel(name)
     }
 }

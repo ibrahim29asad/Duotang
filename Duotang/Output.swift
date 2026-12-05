@@ -5,12 +5,36 @@ import SwiftMath   // Swift Package: https://github.com/mgriebling/SwiftMath
 
 // MARK: - LaTeX source
 
+/// One line of the output document, in page order.
+enum DocLine {
+    case math([MathBlock])
+    case text(String)
+
+    /// Math rows and typed text merged top-to-bottom by where they sit on the page.
+    /// The annotation layer is never included.
+    static func merge(rows: [[MathBlock]], texts: [TextBox]) -> [DocLine] {
+        var items: [(y: CGFloat, line: DocLine)] = rows.map { row in
+            (row.map(\.bounds.minY).min() ?? 0, .math(row))
+        }
+        for t in texts {
+            let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { items.append((t.y, .text(text))) }
+        }
+        return items.sorted { $0.y < $1.y }.map(\.line)
+    }
+}
+
 enum LaTeXDocument {
-    /// One display equation per handwritten row; expressions side by side in a row are
-    /// separated by \qquad. Compiles with pdflatex / Overleaf.
-    static func source(rows: [[MathBlock]]) -> String {
-        let body = rows.map { row in
-            "\\[\n  " + row.map(\.latex).joined(separator: " \\qquad ") + "\n\\]"
+    /// One display equation per handwritten row (side-by-side expressions separated by \qquad),
+    /// typed text as normal paragraphs. Compiles with pdflatex / Overleaf.
+    static func source(rows: [[MathBlock]], texts: [TextBox]) -> String {
+        let body = DocLine.merge(rows: rows, texts: texts).map { line -> String in
+            switch line {
+            case .math(let row):
+                return "\\[\n  " + row.map(\.latex).joined(separator: " \\qquad ") + "\n\\]"
+            case .text(let text):
+                return escape(text).replacingOccurrences(of: "\n", with: "\n\n")
+            }
         }.joined(separator: "\n\n")
 
         return """
@@ -24,6 +48,21 @@ enum LaTeXDocument {
 
         """
     }
+
+    /// Makes typed text safe inside LaTeX.
+    static func escape(_ s: String) -> String {
+        var out = ""
+        for ch in s {
+            switch ch {
+            case "\\": out += "\\textbackslash{}"
+            case "{", "}", "$", "&", "#", "_", "%": out += "\\" + String(ch)
+            case "^": out += "\\textasciicircum{}"
+            case "~": out += "\\textasciitilde{}"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
 }
 
 // MARK: - PDF (rendered on the iPad, no TeX installation needed)
@@ -33,37 +72,50 @@ enum PDFBuilder {
     static let margin: CGFloat = 54
     static let fontSize: CGFloat = 20
 
-    static func render(rows: [[MathBlock]]) -> Data {
+    static func render(rows: [[MathBlock]], texts: [TextBox]) -> Data {
         UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
             ctx.beginPage()
             let maxX = page.width - margin
             var y = margin
 
-            for row in rows {
-                var x = margin
-                var lineHeight: CGFloat = 0
+            for line in DocLine.merge(rows: rows, texts: texts) {
+                switch line {
+                case .text(let text):
+                    let s = NSAttributedString(string: text, attributes: [
+                        .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black,
+                    ])
+                    let r = s.boundingRect(with: CGSize(width: page.width - 2 * margin, height: .greatestFiniteMagnitude),
+                                           options: .usesLineFragmentOrigin, context: nil).integral
+                    if y + r.height > page.height - margin { ctx.beginPage(); y = margin }
+                    s.draw(with: CGRect(x: margin, y: y, width: page.width - 2 * margin, height: r.height),
+                           options: .usesLineFragmentOrigin, context: nil)
+                    y += r.height + 16
 
-                for block in row {
-                    let item = drawable(for: block.latex)
+                case .math(let row):
+                    var x = margin
+                    var lineHeight: CGFloat = 0
+                    for block in row {
+                        let item = drawable(for: block.latex)
 
-                    // Wrap if the row is wider than the page.
-                    if x > margin && x + item.size.width > maxX {
-                        y += lineHeight + 12; x = margin; lineHeight = 0
+                        // Wrap if the row is wider than the page.
+                        if x > margin && x + item.size.width > maxX {
+                            y += lineHeight + 12; x = margin; lineHeight = 0
+                        }
+                        if y + item.size.height > page.height - margin {
+                            ctx.beginPage(); y = margin
+                        }
+
+                        let cg = ctx.cgContext
+                        cg.saveGState()
+                        cg.translateBy(x: x, y: y)
+                        item.draw()
+                        cg.restoreGState()
+
+                        x += item.size.width + 28
+                        lineHeight = max(lineHeight, item.size.height)
                     }
-                    if y + item.size.height > page.height - margin {
-                        ctx.beginPage(); y = margin
-                    }
-
-                    let cg = ctx.cgContext
-                    cg.saveGState()
-                    cg.translateBy(x: x, y: y)
-                    item.draw()
-                    cg.restoreGState()
-
-                    x += item.size.width + 28
-                    lineHeight = max(lineHeight, item.size.height)
+                    y += lineHeight + 22
                 }
-                y += lineHeight + 22
             }
         }
     }
@@ -90,6 +142,9 @@ enum PDFBuilder {
                 cg.saveGState()
                 cg.translateBy(x: 0, y: size.height)
                 cg.scaleBy(x: 1, y: -1)
+                // Text drawn earlier on the page (typed text) leaves a flipped text matrix behind,
+                // which turned every glyph upside down. Always start the math from a clean one.
+                cg.textMatrix = .identity
                 label.draw(label.bounds)
                 cg.restoreGState()
             })
@@ -133,15 +188,17 @@ struct LaTeXView: View {
     @ObservedObject var store: DrawingStore
 
     var body: some View {
-        if store.rows.isEmpty {
+        if store.rows.isEmpty && !store.hasText {
             ContentUnavailableView("Nothing to show yet",
                                    systemImage: "function",
                                    description: Text("Write something in Handwriting mode."))
         } else {
             List {
-                Section("Expressions — edit to fix a misread") {
-                    ForEach(store.rows.flatMap { $0 }) { block in
-                        BlockRow(block: block) { store.setLatex($0, for: block) }
+                if !store.rows.isEmpty {
+                    Section("Expressions — edit to fix a misread") {
+                        ForEach(store.rows.flatMap { $0 }) { block in
+                            BlockRow(block: block) { store.setLatex($0, for: block) }
+                        }
                     }
                 }
                 Section("Document") {
