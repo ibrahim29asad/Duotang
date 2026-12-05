@@ -23,11 +23,21 @@ struct ContentView: View {
     @State private var confirmClear = false
     @State private var barDrag: CGSize = .zero
 
-    @AppStorage("penColor2") private var penColorIndex = 1         // White
-    @AppStorage("annotColor") private var annotColorIndex = 1      // Red
+    @AppStorage("penColor3") private var penColorIndex = 0         // Ink (black or white)
+    @AppStorage("annotColor2") private var annotColorIndex = 0     // Yellow
     @AppStorage("penEraserWhole") private var penEraserWhole = false
     @AppStorage("annotEraserWhole") private var annotEraserWhole = true
-    @AppStorage("paperDark") private var paperDark = true
+    @AppStorage("paperStyle") private var paperStyle = "auto"     // auto / dark / light
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Automatic follows the iPad's Dark Mode setting.
+    private var paperDark: Bool {
+        switch paperStyle {
+        case "dark": return true
+        case "light": return false
+        default: return colorScheme == .dark
+        }
+    }
     @AppStorage("barEdge") private var barEdgeRaw = BarEdge.bottom.rawValue
 
     var body: some View {
@@ -50,6 +60,9 @@ struct ContentView: View {
                         Task { await store.compile() }
                     }
                 }
+                // Ink is the opposite of the paper: flip black/white strokes when the paper changes.
+                .onAppear { store.matchInk(toDarkPaper: paperDark) }
+                .onChange(of: paperDark) { _, dark in store.matchInk(toDarkPaper: dark) }
                 .confirmationDialog("Clear the whole page?", isPresented: $confirmClear, titleVisibility: .visible) {
                     Button("Clear page", role: .destructive) { store.clearPage() }
                 } message: {
@@ -74,6 +87,7 @@ struct ContentView: View {
                                 annotEraserWhole: annotEraserWhole,
                                 paperDark: paperDark,
                                 pageWidth: store.pageWidth,
+                                inkRevision: store.inkRevision,
                                 controller: canvasController,
                                 onTextFocus: { id in
                                     focusedText = id
@@ -168,7 +182,11 @@ struct ContentView: View {
                 }
 
                 Menu {
-                    Toggle("Dark paper", isOn: $paperDark)
+                    Picker("Paper", selection: $paperStyle) {
+                        Label("Automatic (match iPad)", systemImage: "circle.lefthalf.filled").tag("auto")
+                        Label("Dark", systemImage: "moon").tag("dark")
+                        Label("Light", systemImage: "sun.max").tag("light")
+                    }
                 } label: {
                     Label("Paper", systemImage: "doc.richtext")
                 }

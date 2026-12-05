@@ -33,7 +33,7 @@ enum HandwritingPDF {
         let textItems: [(NSAttributedString, CGRect)] = texts.compactMap { t in
             guard !t.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let s = NSAttributedString(string: t.text, attributes: [
-                .font: textFont, .foregroundColor: PenBar.color(t.colorIndex),
+                .font: textFont, .foregroundColor: PenBar.color(t.colorIndex, dark: paperDark),
             ])
             let h = s.boundingRect(with: CGSize(width: t.width - 10, height: .greatestFiniteMagnitude),
                                    options: .usesLineFragmentOrigin, context: nil).height

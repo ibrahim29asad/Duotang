@@ -6,6 +6,7 @@ import Combine
 struct MathBlock: Identifiable, Equatable {
     let id: String          // position in reading order ("row-col"), unique
     let key: String         // content key: same strokes + same internal layout → same key
+    let strokeKey: String   // the exact strokes: your LaTeX fixes are stored under this
     var bounds: CGRect      // where it sits on the page
     var latex: String
 }
@@ -25,6 +26,7 @@ final class DrawingStore: ObservableObject {
     private static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private static let drawingURL = docs.appendingPathComponent("notebook.drawing")
     private static let cacheURL = docs.appendingPathComponent("recognitions.json")
+    private static let correctionsURL = docs.appendingPathComponent("corrections.json")
     private static let annotationsURL = docs.appendingPathComponent("annotations.drawing")
     private static let textURL = docs.appendingPathComponent("textboxes.json")
 
@@ -45,6 +47,9 @@ final class DrawingStore: ObservableObject {
     /// scales the page instead of cutting writing off. Wider only for notes written before this existed.
     @Published private(set) var pageWidth: CGFloat = PageMetrics.defaultWidth
 
+    /// Goes up whenever the app rewrites the ink itself, so the canvas knows to reload it.
+    @Published private(set) var inkRevision = 0
+
     var hasText: Bool {
         textBoxes.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
@@ -61,6 +66,9 @@ final class DrawingStore: ObservableObject {
     /// doesn't depend on where an expression sits, moving an expression doesn't re-run the model,
     /// and your corrections stay with it.
     private var cache: [String: String]
+    /// Your LaTeX fixes, tied to the strokes themselves: they follow the handwriting wherever you
+    /// move it, and only go away once you erase or add to those strokes.
+    private var corrections: [String: String]
     private let recognizer: any MathRecognizer
     private var saveWork: DispatchWorkItem?
 
@@ -93,6 +101,13 @@ final class DrawingStore: ObservableObject {
             cache = [:]
         }
 
+        if let data = try? Data(contentsOf: Self.correctionsURL),
+           let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+            corrections = saved
+        } else {
+            corrections = [:]
+        }
+
         if let model = CoreMLMathRecognizer() {
             recognizer = model
         } else {
@@ -114,6 +129,33 @@ final class DrawingStore: ObservableObject {
         pageWidth = PageMetrics.defaultWidth
     }
 
+    /// "Ink" is black on light paper and white on dark paper. When the paper flips, flip existing
+    /// black/white strokes to match. Other colours are left alone. Remembers which paper the ink
+    /// was last matched to, so it only runs when the paper actually changed.
+    func matchInk(toDarkPaper dark: Bool) {
+        let key = "inkMatchesDarkPaper"
+        let current = UserDefaults.standard.object(forKey: key) as? Bool ?? true   // notes so far were on dark paper
+        guard current != dark else { return }
+        UserDefaults.standard.set(dark, forKey: key)
+
+        var changed = false
+        let strokes = drawing.strokes.map { stroke -> PKStroke in
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            stroke.ink.color.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let isBlack = r < 0.03 && g < 0.03 && b < 0.03
+            let isWhite = r > 0.97 && g > 0.97 && b > 0.97
+            guard (dark && isBlack) || (!dark && isWhite) else { return stroke }
+            changed = true
+            let ink = PKInk(stroke.ink.inkType, color: dark ? .white : .black)
+            // Same path → same stroke identity, so LaTeX fixes stay attached.
+            return PKStroke(ink: ink, path: stroke.path, transform: stroke.transform, mask: stroke.mask)
+        }
+        if changed {
+            drawing = PKDrawing(strokes: strokes)
+            inkRevision += 1
+        }
+    }
+
     func removeEmptyTextBoxes() {
         let kept = textBoxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if kept.count != textBoxes.count { textBoxes = kept }
@@ -132,14 +174,17 @@ final class DrawingStore: ObservableObject {
             var blocks: [MathBlock] = []
             for (c, group) in row.enumerated() {
                 let latex: String
-                if let known = cache[group.key] {
+                if let fixed = corrections[group.strokeKey] {
+                    latex = fixed                       // your edit wins, wherever the ink has moved
+                } else if let known = cache[group.key] {
                     latex = known
                 } else {
                     let ink = InkGrouping.ink(for: group.strokeIndices, in: snapshot)
                     latex = (try? await recognizer.recognize(ink)) ?? #"\text{?}"#
                     cache[group.key] = latex
                 }
-                blocks.append(MathBlock(id: "\(r)-\(c)", key: group.key, bounds: group.bounds, latex: latex))
+                blocks.append(MathBlock(id: "\(r)-\(c)", key: group.key, strokeKey: group.strokeKey,
+                                        bounds: group.bounds, latex: latex))
             }
             newRows.append(blocks)
         }
@@ -149,11 +194,12 @@ final class DrawingStore: ObservableObject {
         saveCache()
     }
 
-    /// Manual fix from the LaTeX screen. Applies to every copy of that expression.
+    /// Manual fix from the LaTeX screen. Sticks to those exact strokes: move them anywhere and it
+    /// stays; erase or add a stroke and the model reads the expression fresh.
     func setLatex(_ latex: String, for block: MathBlock) {
-        cache[block.key] = latex
+        corrections[block.strokeKey] = latex
         for r in rows.indices {
-            for c in rows[r].indices where rows[r][c].key == block.key {
+            for c in rows[r].indices where rows[r][c].strokeKey == block.strokeKey {
                 rows[r][c].latex = latex
             }
         }
@@ -194,6 +240,9 @@ final class DrawingStore: ObservableObject {
     private func saveCache() {
         if let data = try? JSONEncoder().encode(cache) {
             try? data.write(to: Self.cacheURL, options: .atomic)
+        }
+        if let data = try? JSONEncoder().encode(corrections) {
+            try? data.write(to: Self.correctionsURL, options: .atomic)
         }
     }
 }

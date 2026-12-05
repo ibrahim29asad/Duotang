@@ -13,7 +13,8 @@ typealias Ink = [[InkPoint]]
 struct StrokeGroup {
     var strokeIndices: [Int]
     var bounds: CGRect
-    var key: String
+    var key: String          // shape + layout: reuses the model's reading when nothing changed
+    var strokeKey: String    // which strokes these are: survives moving, changes when you erase/add
 }
 
 enum InkGrouping {
@@ -60,7 +61,8 @@ enum InkGrouping {
             let bounds = indices.map { rects[$0] }.reduce(CGRect.null) { $0.union($1) }
             return StrokeGroup(strokeIndices: indices.sorted(),
                                bounds: bounds,
-                               key: groupKey(indices, strokes: strokes, origin: bounds.origin))
+                               key: groupKey(indices, strokes: strokes, origin: bounds.origin),
+                               strokeKey: identityKey(indices, strokes: strokes))
         }
 
         // Rows: an expression joins a row if its vertical centre falls inside that row.
@@ -124,6 +126,19 @@ enum InkGrouping {
         var h = FNV()
         for e in entries { h.add(Int(truncatingIfNeeded: e.0)); h.add(e.1); h.add(e.2) }
         return String(h.value, radix: 16)
+    }
+
+    /// Identifies the exact strokes in an expression by when each was drawn (and its point count).
+    /// Moving, lassoing or rotating never changes this; erasing or adding a stroke does.
+    private static func identityKey(_ indices: [Int], strokes: [PKStroke]) -> String {
+        let ids = indices.map { i -> (Int64, Int) in
+            let path = strokes[i].path
+            return (Int64((path.creationDate.timeIntervalSinceReferenceDate * 1000).rounded()), path.count)
+        }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+
+        var h = FNV()
+        for (time, count) in ids { h.add(Int(time)); h.add(count) }
+        return "s" + String(h.value, radix: 16)
     }
 
     /// Hash of a stroke's shape, unaffected by where it is on the page.

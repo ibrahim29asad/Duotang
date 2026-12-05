@@ -120,7 +120,7 @@ final class NotebookCanvas: PKCanvasView {
         // Set the tools FIRST: PencilKit can switch its drawing gesture back on when the tool changes.
         tool = c.tool == .penEraser
             ? PKEraserTool(c.penEraserWhole ? .vector : .bitmap)
-            : PKInkingTool(.pen, color: PenBar.color(c.penColorIndex))
+            : PKInkingTool(.pen, color: PenBar.color(c.penColorIndex, dark: c.paperDark))
         annotationCanvas.tool = c.tool == .annotateEraser
             ? PKEraserTool(c.annotEraserWhole ? .vector : .bitmap)
             : PKInkingTool(.pen, color: PenBar.annotationColor(c.annotColorIndex))
@@ -269,7 +269,7 @@ final class NotebookCanvas: PKCanvasView {
         let typing = isTyping
         for b in boxes {
             let v = textViews[b.id] ?? makeBox(b.id)
-            v.apply(text: b.text, color: PenBar.color(b.colorIndex),
+            v.apply(text: b.text, color: PenBar.color(b.colorIndex, dark: config?.paperDark ?? true),
                     origin: CGPoint(x: b.x, y: b.y), width: b.width,
                     zoom: zoomScale, moveIt: drag == nil)
             v.setTyping(typing)
@@ -649,12 +649,14 @@ struct ScrollingCanvas: UIViewRepresentable {
     var annotEraserWhole: Bool
     var paperDark: Bool
     var pageWidth: CGFloat
+    var inkRevision: Int        // bumps when the app rewrites the ink itself (e.g. Ink colour flip)
     var controller: CanvasController
     var onTextFocus: (UUID?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> NotebookCanvas {
+        context.coordinator.inkRevision = inkRevision
         let canvas = NotebookCanvas()
         canvas.setUp()
         canvas.pageWidth = pageWidth
@@ -700,7 +702,8 @@ struct ScrollingCanvas: UIViewRepresentable {
 
         // Only push changes that came from outside the canvas (Clear, etc.)
         co.isPushing = true
-        if canvas.drawing.strokes.count != drawing.strokes.count {
+        if canvas.drawing.strokes.count != drawing.strokes.count || co.inkRevision != inkRevision {
+            co.inkRevision = inkRevision
             canvas.clearSelection()
             canvas.drawing = drawing
         }
@@ -722,6 +725,7 @@ struct ScrollingCanvas: UIViewRepresentable {
     final class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
         var parent: ScrollingCanvas
         var isPushing = false   // true while SwiftUI is setting a drawing itself
+        var inkRevision = 0
 
         init(_ parent: ScrollingCanvas) { self.parent = parent }
 

@@ -68,10 +68,10 @@ struct PenBar: View {
 
     static let nyuPurple = UIColor(hex: 0x57068C)
 
-    /// Main pen (and text) colours.
+    /// Main pen (and text) colours. Index 0 is "Ink": black on light paper, white on dark paper,
+    /// and it flips automatically when the paper changes.
     static let colors: [UIColor] = [
-        UIColor(hex: 0x000000),   // Black
-        UIColor(hex: 0xFFFFFF),   // White
+        UIColor(hex: 0x000000),   // Ink (auto) — placeholder, see color(_:dark:)
         UIColor(hex: 0x8E8E93),   // Grey
         nyuPurple,                // NYU purple
         UIColor(hex: 0xD6001C),   // University of Calgary red
@@ -79,16 +79,20 @@ struct PenBar: View {
         UIColor(hex: 0x449f21),   // Green
         UIColor(hex: 0xff53d1),   // Pink
     ]
-    static let names = ["Black", "White", "Grey", "NYU purple", "Calgary red", "Blue", "Green", "Pink"]
+    static let names = ["Ink (black or white)", "Grey", "NYU purple", "Calgary red", "Blue", "Green", "Pink"]
 
-    /// Annotation pen colours (the model never reads these).
+    /// Annotation pen colours (the model never reads these): Arthur-style yellow and brown.
     static let annotationColors: [UIColor] = [
-        UIColor(hex: 0x007AFF),   // Blue
-        UIColor(hex: 0xFF3B30),   // Red
+        UIColor(hex: 0xF7C948),   // Yellow
+        UIColor(hex: 0x8B5A2B),   // Brown
     ]
-    static let annotationNames = ["Blue", "Red"]
+    static let annotationNames = ["Yellow", "Brown"]
 
-    static func color(_ i: Int) -> UIColor { colors[min(max(i, 0), colors.count - 1)] }
+    static func color(_ i: Int, dark: Bool) -> UIColor {
+        let i = min(max(i, 0), colors.count - 1)
+        if i == 0 { return dark ? .white : .black }
+        return colors[i]
+    }
     static func annotationColor(_ i: Int) -> UIColor {
         annotationColors[min(max(i, 0), annotationColors.count - 1)]
     }
@@ -123,7 +127,7 @@ struct PenBar: View {
                 }
             } else {
                 ForEach(Self.colors.indices, id: \.self) { i in
-                    swatch(Self.colors[i], selected: i == penColorIndex, name: Self.names[i]) {
+                    swatch(Self.colors[i], selected: i == penColorIndex, name: Self.names[i], auto: i == 0) {
                         penColorIndex = i
                         if tool == .penEraser || tool == .lasso || tool == .hand { tool = .pen }
                         onColorPicked(i)
@@ -202,10 +206,15 @@ struct PenBar: View {
         .accessibilityLabel(label)
     }
 
-    private func swatch(_ ui: UIColor, selected: Bool, name: String, action: @escaping () -> Void) -> some View {
+    private func swatch(_ ui: UIColor, selected: Bool, name: String, auto: Bool = false,
+                        action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Circle()
-                .fill(Color(uiColor: ui))
+                .fill(auto
+                      ? AnyShapeStyle(LinearGradient(stops: [.init(color: .black, location: 0.5),
+                                                             .init(color: .white, location: 0.5)],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                      : AnyShapeStyle(Color(uiColor: ui)))
                 .frame(width: 24, height: 24)
                 .overlay(Circle().stroke(Color.gray.opacity(0.6), lineWidth: 1))
                 .overlay(

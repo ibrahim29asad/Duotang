@@ -215,19 +215,27 @@ private struct BlockRow: View {
     let block: MathBlock
     let commit: (String) -> Void
     @State private var text = ""
+    @FocusState private var editing: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            MathLabel(latex: block.latex)
+            MathLabel(latex: editing ? text : block.latex)   // preview updates as you type
             TextField("LaTeX", text: $text)
                 .font(.system(.body, design: .monospaced))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .onSubmit { if text != block.latex { commit(text) } }
+                .focused($editing)
+                .onSubmit(save)
         }
         .padding(.vertical, 4)
         .onAppear { text = block.latex }
-        .onChange(of: block.latex) { _, new in text = new }
+        .onChange(of: block.latex) { _, new in if !editing { text = new } }
+        .onChange(of: editing) { _, now in if !now { save() } }   // tapping away saves too
+        .onDisappear(perform: save)                               // so does switching tabs
+    }
+
+    private func save() {
+        if text != block.latex { commit(text) }
     }
 }
 
