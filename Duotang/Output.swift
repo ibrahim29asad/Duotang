@@ -7,20 +7,73 @@ import SwiftMath   // Swift Package: https://github.com/mgriebling/SwiftMath
 
 /// One line of the output document, in page order.
 enum DocLine {
-    case math([MathBlock])
+    /// A row of handwritten math (centred), with any typed text placed beside it.
+    case math([MathBlock], left: String?, right: String?)
+    /// A typed paragraph on its own line.
     case text(String)
 
-    /// Math rows and typed text merged top-to-bottom by where they sit on the page.
-    /// The annotation layer is never included.
+    /// Lays the page out top to bottom (the annotation layer is never included):
+    /// - text beside a row of math, not touching its strokes → on that line, on the side it's on
+    /// - text that overlaps strokes → its own line, under the lowest row of math it touches
+    /// - any other text → its own paragraph, in page order
     static func merge(rows: [[MathBlock]], texts: [TextBox]) -> [DocLine] {
-        var items: [(y: CGFloat, line: DocLine)] = rows.map { row in
-            (row.map(\.bounds.minY).min() ?? 0, .math(row))
+        struct Row { var blocks: [MathBlock]; var rect: CGRect; var left: [(CGFloat, String)] = []; var right: [(CGFloat, String)] = []; var under: [(CGFloat, String)] = [] }
+        var mathRows: [Row] = rows.map { row in
+            Row(blocks: row, rect: row.map(\.bounds).reduce(CGRect.null) { $0.union($1) })
         }
+        var paragraphs: [(y: CGFloat, text: String)] = []
+
         for t in texts {
             let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { items.append((t.y, .text(text))) }
+            guard !text.isEmpty else { continue }
+            let rect = textRect(t)
+
+            // 1. Overlapping strokes → under the lowest row it touches.
+            let touched = mathRows.indices.filter { r in mathRows[r].blocks.contains { $0.bounds.intersects(rect) } }
+            if let lowest = touched.max(by: { mathRows[$0].rect.maxY < mathRows[$1].rect.maxY }) {
+                mathRows[lowest].under.append((rect.minY, text))
+                continue
+            }
+
+            // 2. Beside a row (shares most of its height with the row) → on that line.
+            let beside = mathRows.indices.filter { r in
+                let row = mathRows[r].rect
+                let overlap = min(row.maxY, rect.maxY) - max(row.minY, rect.minY)
+                return overlap > 0.5 * min(row.height, rect.height)
+            }
+            if let r = beside.min(by: { abs(mathRows[$0].rect.midY - rect.midY) < abs(mathRows[$1].rect.midY - rect.midY) }) {
+                if rect.midX < mathRows[r].rect.midX {
+                    mathRows[r].left.append((rect.minX, text))
+                } else {
+                    mathRows[r].right.append((rect.minX, text))
+                }
+                continue
+            }
+
+            // 3. Anywhere else → its own paragraph.
+            paragraphs.append((rect.minY, text))
         }
-        return items.sorted { $0.y < $1.y }.map(\.line)
+
+        func joined(_ items: [(CGFloat, String)]) -> String? {
+            items.isEmpty ? nil : items.sorted { $0.0 < $1.0 }.map { $0.1 }.joined(separator: " ")
+        }
+
+        var items: [(y: CGFloat, order: Int, lines: [DocLine])] = []
+        for row in mathRows {
+            var lines: [DocLine] = [.math(row.blocks, left: joined(row.left), right: joined(row.right))]
+            lines += row.under.sorted { $0.0 < $1.0 }.map { DocLine.text($0.1) }
+            items.append((row.rect.minY, 0, lines))
+        }
+        for p in paragraphs { items.append((p.y, 1, [.text(p.text)])) }
+        return items.sorted { ($0.y, $0.order) < ($1.y, $1.order) }.flatMap { $0.lines }
+    }
+
+    /// Where a text box sits on the page (same measurements as the on-page box).
+    static func textRect(_ t: TextBox) -> CGRect {
+        let s = NSAttributedString(string: t.text, attributes: [.font: HandwritingPDF.textFont])
+        let h = s.boundingRect(with: CGSize(width: max(t.width - 10, 10), height: .greatestFiniteMagnitude),
+                               options: .usesLineFragmentOrigin, context: nil).height
+        return CGRect(x: t.x, y: t.y, width: t.width, height: max(ceil(h) + 16, 44))
     }
 }
 
@@ -30,8 +83,12 @@ enum LaTeXDocument {
     static func source(rows: [[MathBlock]], texts: [TextBox]) -> String {
         let body = DocLine.merge(rows: rows, texts: texts).map { line -> String in
             switch line {
-            case .math(let row):
-                return "\\[\n  " + row.map(\.latex).joined(separator: " \\qquad ") + "\n\\]"
+            case .math(let row, let left, let right):
+                var parts: [String] = []
+                if let left { parts.append("\\text{" + escape(left) + "}") }
+                parts += row.map(\.latex)
+                if let right { parts.append("\\text{" + escape(right) + "}") }
+                return "\\[\n  " + parts.joined(separator: " \\qquad ") + "\n\\]"
             case .text(let text):
                 return escape(text).replacingOccurrences(of: "\n", with: "\n\n")
             }
@@ -91,33 +148,48 @@ enum PDFBuilder {
                            options: .usesLineFragmentOrigin, context: nil)
                     y += r.height + 16
 
-                case .math(let row):
-                    var x = margin
-                    var lineHeight: CGFloat = 0
-                    for block in row {
-                        let item = drawable(for: block.latex)
+                case .math(let row, let left, let right):
+                    // Everything on this line: [text] math … math [text], centred as a group.
+                    var items: [(size: CGSize, draw: () -> Void)] = []
+                    if let left { items.append(textItem(left, maxWidth: (maxX - margin) * 0.4)) }
+                    items += row.map { drawable(for: $0.latex) }
+                    if let right { items.append(textItem(right, maxWidth: (maxX - margin) * 0.4)) }
 
-                        // Wrap if the row is wider than the page.
+                    let gap: CGFloat = 24
+                    let total = items.map { $0.size.width }.reduce(0, +) + gap * CGFloat(max(items.count - 1, 0))
+                    let available = maxX - margin
+                    var x = total <= available ? margin + (available - total) / 2 : margin
+                    var lineHeight = items.map { $0.size.height }.max() ?? 0
+
+                    if y + lineHeight > page.height - margin { ctx.beginPage(); y = margin }
+
+                    for item in items {
+                        // Too wide for one line: wrap (left-aligned) like before.
                         if x > margin && x + item.size.width > maxX {
-                            y += lineHeight + 12; x = margin; lineHeight = 0
+                            y += lineHeight + 12; x = margin; lineHeight = item.size.height
+                            if y + item.size.height > page.height - margin { ctx.beginPage(); y = margin }
                         }
-                        if y + item.size.height > page.height - margin {
-                            ctx.beginPage(); y = margin
-                        }
-
                         let cg = ctx.cgContext
                         cg.saveGState()
-                        cg.translateBy(x: x, y: y)
+                        cg.translateBy(x: x, y: y + (lineHeight - item.size.height) / 2)   // centre vertically
                         item.draw()
                         cg.restoreGState()
-
-                        x += item.size.width + 28
-                        lineHeight = max(lineHeight, item.size.height)
+                        x += item.size.width + gap
                     }
                     y += lineHeight + 22
                 }
             }
         }
+    }
+
+    /// Plain text that sits on a math line.
+    private static func textItem(_ text: String, maxWidth: CGFloat) -> (size: CGSize, draw: () -> Void) {
+        let s = NSAttributedString(string: text, attributes: [
+            .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black,
+        ])
+        let size = s.boundingRect(with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+                                  options: .usesLineFragmentOrigin, context: nil).integral.size
+        return (size, { s.draw(with: CGRect(origin: .zero, size: size), options: .usesLineFragmentOrigin, context: nil) })
     }
 
     /// The PDF always gets built: LaTeX the renderer can't parse is shown as red source text
