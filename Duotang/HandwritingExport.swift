@@ -23,7 +23,7 @@ enum HandwritingPDF {
     }
 
     @MainActor
-    static func render(drawing: PKDrawing, annotations: PKDrawing, texts: [TextBox],
+    static func render(drawing: PKDrawing, annotations: PKDrawing, texts: [TextBox], images: [ImageBox] = [],
                        pageWidth: CGFloat, paperDark: Bool) -> Data {
         let width = max(pageWidth, 1)
         let pageH = PageMetrics.pageHeight(forWidth: width)
@@ -44,6 +44,14 @@ enum HandwritingPDF {
         if !drawing.strokes.isEmpty { bottom = max(bottom, drawing.bounds.maxY) }
         if !annotations.strokes.isEmpty { bottom = max(bottom, annotations.bounds.maxY) }
         for (_, r) in textItems { bottom = max(bottom, r.maxY) }
+        for img in images { bottom = max(bottom, img.fullRect.maxY) }
+
+        let captionStyle = NSMutableParagraphStyle()
+        captionStyle.alignment = .center
+        let captionAttrs: [NSAttributedString.Key: Any] = [
+            .font: ImageBox.captionFont, .foregroundColor: PenBar.color(0, dark: paperDark),
+            .paragraphStyle: captionStyle,
+        ]
         let pages = max(1, Int(ceil(bottom / pageH)))
 
         let light = UITraitCollection(userInterfaceStyle: .light)   // true colours, no dark-mode swap
@@ -66,6 +74,14 @@ enum HandwritingPDF {
                 cg.saveGState()
                 cg.scaleBy(x: scale, y: scale)
                 cg.translateBy(x: 0, y: -rect.minY)
+                for img in images where img.fullRect.intersects(rect) {   // images sit under the ink
+                    ImageStore.load(img.file)?.draw(in: img.imageRect)
+                    let caption = img.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !caption.isEmpty {
+                        NSAttributedString(string: caption, attributes: captionAttrs)
+                            .draw(with: img.captionRect.insetBy(dx: 0, dy: 4), options: .usesLineFragmentOrigin, context: nil)
+                    }
+                }
                 ink.draw(in: rect)
                 for (s, r) in textItems where r.intersects(rect) {
                     s.draw(with: r, options: .usesLineFragmentOrigin, context: nil)
@@ -80,7 +96,10 @@ enum HandwritingPDF {
 /// Opens the iPad share sheet (Save to Files, AirDrop, Messages, Mail …) for a file.
 enum ShareSheet {
     @MainActor
-    static func present(_ url: URL) {
+    static func present(_ url: URL) { present([url]) }
+
+    @MainActor
+    static func present(_ urls: [URL]) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
               let root = scene.keyWindow?.rootViewController ?? scene.windows.first?.rootViewController
@@ -89,7 +108,7 @@ enum ShareSheet {
         var top = root
         while let shown = top.presentedViewController { top = shown }
 
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
         if let pop = sheet.popoverPresentationController {   // iPad shows it as a popover by the top-right buttons
             pop.sourceView = top.view
             pop.sourceRect = CGRect(x: top.view.bounds.maxX - 120, y: top.view.safeAreaInsets.top + 4, width: 1, height: 1)

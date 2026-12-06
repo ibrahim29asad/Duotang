@@ -48,6 +48,8 @@ final class NotebookCanvas: PKCanvasView {
     var onTextChanged: ((UUID, String) -> Void)?
     var onTextMoved: ((UUID, CGPoint) -> Void)?
     var onTextResized: ((UUID, CGFloat) -> Void)?
+    var onImageChanged: ((ImageBox) -> Void)?
+    var onImageDeleted: ((UUID) -> Void)?
     var onTextFocus: ((UUID?) -> Void)?
 
     /// How far you can zoom in past "page fits the screen width".
@@ -65,6 +67,7 @@ final class NotebookCanvas: PKCanvasView {
 
     private var config: CanvasConfig?
     private var textViews: [UUID: TextBoxView] = [:]
+    private var imageViews: [UUID: ImageBoxView] = [:]
     private var pendingFocus: UUID?
 
     private let pageLayer: CAShapeLayer = {
@@ -114,7 +117,9 @@ final class NotebookCanvas: PKCanvasView {
         let old = config
         config = c
 
-        backgroundColor = HandwritingPDF.paperColor(dark: c.paperDark)
+        // Transparent, so images can sit *under* the ink. The paper colour is drawn behind the canvas.
+        backgroundColor = .clear
+        isOpaque = false
         pageLayer.strokeColor = (c.paperDark ? UIColor.white : UIColor.black).withAlphaComponent(0.3).cgColor
 
         // Set the tools FIRST: PencilKit can switch its drawing gesture back on when the tool changes.
@@ -141,6 +146,7 @@ final class NotebookCanvas: PKCanvasView {
         let typing = free && c.tool == .text
         textTap.isEnabled = typing
         for v in textViews.values { v.setTyping(typing) }
+        for v in imageViews.values { arrange(v, editing: typing) }
         if !typing { endEditing(true) }
         if old?.selecting == true && !c.selecting { clearSelection() }
     }
@@ -181,6 +187,7 @@ final class NotebookCanvas: PKCanvasView {
         annotationCanvas.zoomScale = z
 
         for v in textViews.values { v.setZoom(z) }
+        for v in imageViews.values { v.setZoom(z) }
         pageLinesKey = .zero
         if let r = selectionRect { showSelection(r) }
         growIfNeeded()
@@ -195,6 +202,7 @@ final class NotebookCanvas: PKCanvasView {
         if !drawing.strokes.isEmpty { bottom = max(bottom, drawing.bounds.maxY) }
         if !annotationCanvas.drawing.strokes.isEmpty { bottom = max(bottom, annotationCanvas.drawing.bounds.maxY) }
         for v in textViews.values { bottom = max(bottom, v.pageRect.maxY) }
+        for v in imageViews.values { bottom = max(bottom, v.pageRect.maxY) }
 
         let pageH = PageMetrics.pageHeight(forWidth: pageWidth)
         let screen = bounds.height / max(baseZoom, 0.01)
@@ -249,6 +257,7 @@ final class NotebookCanvas: PKCanvasView {
     @objc private func handleTextTap(_ g: UITapGestureRecognizer) {
         let p = pagePoint(g)
         if textViews.values.contains(where: { $0.pageRect.insetBy(dx: -16, dy: -16).contains(p) }) { return }
+        if imageViews.values.contains(where: { $0.pageRect.insetBy(dx: -16, dy: -16).contains(p) }) { return }
         if let editing = textViews.values.first(where: { $0.textView.isFirstResponder }) {
             editing.textView.resignFirstResponder()   // a tap outside just finishes typing
             return
@@ -304,7 +313,50 @@ final class NotebookCanvas: PKCanvasView {
         return v
     }
 
-    // MARK: Box / lasso select (moves ink, annotations and text together)
+    // MARK: Images
+
+    /// Makes the on-page images match the store.
+    func syncImages(_ images: [ImageBox]) {
+        let ids = Set(images.map(\.id))
+        for (id, v) in Array(imageViews) where !ids.contains(id) {
+            v.removeFromSuperview()
+            imageViews[id] = nil
+        }
+        let editing = isTyping
+        let captionColor = PenBar.color(0, dark: config?.paperDark ?? true)
+        for b in images {
+            let v = imageViews[b.id] ?? makeImage(b.id)
+            v.apply(b, zoom: zoomScale, captionColor: captionColor, moveIt: drag == nil)
+            arrange(v, editing: editing)
+        }
+    }
+
+    private func makeImage(_ id: UUID) -> ImageBoxView {
+        let v = ImageBoxView()
+        v.onChanged = { [weak self] box in
+            self?.onImageChanged?(box)
+            self?.growIfNeeded()
+        }
+        v.onDelete = { [weak self] in self?.onImageDeleted?(id) }
+        imageViews[id] = v
+        addSubview(v)
+        return v
+    }
+
+    /// While editing (Text & images tool) images come to the front so you can grab them;
+    /// otherwise they go to the back, under the ink, so you can write on them.
+    private func arrange(_ v: ImageBoxView, editing: Bool) {
+        v.setEditing(editing)
+        if editing {
+            bringSubviewToFront(v)
+            v.layer.zPosition = 4
+        } else {
+            sendSubviewToBack(v)
+            v.layer.zPosition = -1
+        }
+    }
+
+    // MARK: Box / lasso select (moves ink, annotations, text and images together)
 
     private lazy var boxPan: UIPanGestureRecognizer = {
         let g = UIPanGestureRecognizer(target: self, action: #selector(handleBoxPan(_:)))
@@ -335,12 +387,14 @@ final class NotebookCanvas: PKCanvasView {
     private var selectedInk: [Int] = []
     private var selectedAnnot: [Int] = []
     private var selectedText: [UUID] = []
+    private var selectedImages: [UUID] = []
     private var selectionRect: CGRect?   // page points
 
     func clearSelection() {
         selectedInk = []
         selectedAnnot = []
         selectedText = []
+        selectedImages = []
         selectionRect = nil
         drag = nil
         selectionLayer.path = nil
@@ -385,6 +439,9 @@ final class NotebookCanvas: PKCanvasView {
                 for id in selectedText {
                     if let v = textViews[id] { onTextMoved?(id, v.pageOrigin) }
                 }
+                for id in selectedImages {
+                    if let v = imageViews[id] { onImageChanged?(v.box) }
+                }
                 growIfNeeded()
             case nil:
                 break
@@ -418,11 +475,13 @@ final class NotebookCanvas: PKCanvasView {
         selectedInk = ink.indices.filter { test(ink[$0]) }
         selectedAnnot = annot.indices.filter { test(annot[$0]) }
         selectedText = textViews.filter { textTest($0.value.pageRect) }.map(\.key)
+        selectedImages = imageViews.filter { textTest($0.value.pageRect) }.map(\.key)
 
         var bounds = CGRect.null
         for i in selectedInk { bounds = bounds.union(ink[i].renderBounds) }
         for i in selectedAnnot { bounds = bounds.union(annot[i].renderBounds) }
         for id in selectedText { if let v = textViews[id] { bounds = bounds.union(v.pageRect) } }
+        for id in selectedImages { if let v = imageViews[id] { bounds = bounds.union(v.pageRect) } }
 
         guard !bounds.isNull else { clearSelection(); return }
         selectionRect = bounds.insetBy(dx: -8, dy: -8)
@@ -446,6 +505,7 @@ final class NotebookCanvas: PKCanvasView {
             annotationCanvas.drawing.strokes = strokes
         }
         for id in selectedText { textViews[id]?.move(by: d) }
+        for id in selectedImages { imageViews[id]?.move(by: d) }
         selectionRect = selectionRect?.offsetBy(dx: d.x, dy: d.y)
         if let r = selectionRect { showSelection(r) }
     }
@@ -641,6 +701,7 @@ struct ScrollingCanvas: UIViewRepresentable {
     @Binding var drawing: PKDrawing
     @Binding var annotations: PKDrawing
     @Binding var textBoxes: [TextBox]
+    @Binding var images: [ImageBox]
     @Binding var tool: InkTool
     var boxSelect: Bool
     var penColorIndex: Int
@@ -682,6 +743,13 @@ struct ScrollingCanvas: UIViewRepresentable {
             guard let co, let i = co.parent.textBoxes.firstIndex(where: { $0.id == id }) else { return }
             co.parent.textBoxes[i].width = width
         }
+        canvas.onImageChanged = { [weak co] box in
+            guard let co, let i = co.parent.images.firstIndex(where: { $0.id == box.id }) else { return }
+            co.parent.images[i] = box
+        }
+        canvas.onImageDeleted = { [weak co] id in
+            co?.parent.images.removeAll { $0.id == id }
+        }
         canvas.onTextFocus = { [weak co] id in
             DispatchQueue.main.async { co?.parent.onTextFocus(id) }   // may fire during a SwiftUI update
         }
@@ -719,6 +787,7 @@ struct ScrollingCanvas: UIViewRepresentable {
                                       penEraserWhole: penEraserWhole, annotEraserWhole: annotEraserWhole,
                                       paperDark: paperDark))
         canvas.syncTextBoxes(textBoxes)
+        canvas.syncImages(images)
         canvas.growIfNeeded()
     }
 

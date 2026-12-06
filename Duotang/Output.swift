@@ -11,17 +11,33 @@ enum DocLine {
     case math([MathBlock], left: String?, right: String?)
     /// A typed paragraph on its own line.
     case text(String)
+    /// An image (centred) with its caption.
+    case figure(ImageBox)
 
     /// Lays the page out top to bottom (the annotation layer is never included):
     /// - text beside a row of math, not touching its strokes → on that line, on the side it's on
     /// - text that overlaps strokes → its own line, under the lowest row of math it touches
     /// - any other text → its own paragraph, in page order
-    static func merge(rows: [[MathBlock]], texts: [TextBox]) -> [DocLine] {
-        struct Row { var blocks: [MathBlock]; var rect: CGRect; var left: [(CGFloat, String)] = []; var right: [(CGFloat, String)] = []; var under: [(CGFloat, String)] = [] }
+    /// Images are never placed beside math: under the lowest row they overlap, or on their own.
+    static func merge(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = []) -> [DocLine] {
+        struct Row { var blocks: [MathBlock]; var rect: CGRect; var left: [(CGFloat, String)] = []; var right: [(CGFloat, String)] = []; var under: [(CGFloat, DocLine)] = [] }
         var mathRows: [Row] = rows.map { row in
             Row(blocks: row, rect: row.map(\.bounds).reduce(CGRect.null) { $0.union($1) })
         }
-        var paragraphs: [(y: CGFloat, text: String)] = []
+        var paragraphs: [(y: CGFloat, line: DocLine)] = []
+
+        func lowestTouched(_ rect: CGRect) -> Int? {
+            let touched = mathRows.indices.filter { r in mathRows[r].blocks.contains { $0.bounds.intersects(rect) } }
+            return touched.max { mathRows[$0].rect.maxY < mathRows[$1].rect.maxY }
+        }
+
+        for img in images {
+            if let lowest = lowestTouched(img.fullRect) {
+                mathRows[lowest].under.append((img.y, .figure(img)))
+            } else {
+                paragraphs.append((img.y, .figure(img)))
+            }
+        }
 
         for t in texts {
             let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,9 +45,8 @@ enum DocLine {
             let rect = textRect(t)
 
             // 1. Overlapping strokes → under the lowest row it touches.
-            let touched = mathRows.indices.filter { r in mathRows[r].blocks.contains { $0.bounds.intersects(rect) } }
-            if let lowest = touched.max(by: { mathRows[$0].rect.maxY < mathRows[$1].rect.maxY }) {
-                mathRows[lowest].under.append((rect.minY, text))
+            if let lowest = lowestTouched(rect) {
+                mathRows[lowest].under.append((rect.minY, .text(text)))
                 continue
             }
 
@@ -51,7 +66,7 @@ enum DocLine {
             }
 
             // 3. Anywhere else → its own paragraph.
-            paragraphs.append((rect.minY, text))
+            paragraphs.append((rect.minY, .text(text)))
         }
 
         func joined(_ items: [(CGFloat, String)]) -> String? {
@@ -61,10 +76,10 @@ enum DocLine {
         var items: [(y: CGFloat, order: Int, lines: [DocLine])] = []
         for row in mathRows {
             var lines: [DocLine] = [.math(row.blocks, left: joined(row.left), right: joined(row.right))]
-            lines += row.under.sorted { $0.0 < $1.0 }.map { DocLine.text($0.1) }
+            lines += row.under.sorted { $0.0 < $1.0 }.map { $0.1 }
             items.append((row.rect.minY, 0, lines))
         }
-        for p in paragraphs { items.append((p.y, 1, [.text(p.text)])) }
+        for p in paragraphs { items.append((p.y, 1, [p.line])) }
         return items.sorted { ($0.y, $0.order) < ($1.y, $1.order) }.flatMap { $0.lines }
     }
 
@@ -80,8 +95,9 @@ enum DocLine {
 enum LaTeXDocument {
     /// One display equation per handwritten row (side-by-side expressions separated by \qquad),
     /// typed text as normal paragraphs. Compiles with pdflatex / Overleaf.
-    static func source(rows: [[MathBlock]], texts: [TextBox]) -> String {
-        let body = DocLine.merge(rows: rows, texts: texts).map { line -> String in
+    static func source(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = [],
+                       pageWidth: CGFloat = PageMetrics.defaultWidth) -> String {
+        let body = DocLine.merge(rows: rows, texts: texts, images: images).map { line -> String in
             switch line {
             case .math(let row, let left, let right):
                 var parts: [String] = []
@@ -91,12 +107,21 @@ enum LaTeXDocument {
                 return "\\[\n  " + parts.joined(separator: " \\qquad ") + "\n\\]"
             case .text(let text):
                 return escape(text).replacingOccurrences(of: "\n", with: "\n\n")
+            case .figure(let img):
+                let fraction = min(1, max(0.1, img.width / max(pageWidth, 1)))
+                var lines = ["\\begin{figure}[h!]",
+                             "  \\centering",
+                             "  \\includegraphics[width=" + String(format: "%.2f", fraction) + "\\linewidth]{" + img.file + "}"]
+                let caption = img.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !caption.isEmpty { lines.append("  \\caption{" + escape(caption) + "}") }
+                lines.append("\\end{figure}")
+                return lines.joined(separator: "\n")
             }
         }.joined(separator: "\n\n")
 
         return """
         \\documentclass{article}
-        \\usepackage{amsmath,amssymb}
+        \\usepackage{amsmath,amssymb,graphicx}
         \\begin{document}
 
         \(body)
@@ -129,14 +154,50 @@ enum PDFBuilder {
     static let margin: CGFloat = 54
     static let fontSize: CGFloat = 20
 
-    static func render(rows: [[MathBlock]], texts: [TextBox]) -> Data {
+    static func render(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = [],
+                       pageWidth: CGFloat = PageMetrics.defaultWidth) -> Data {
         UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
             ctx.beginPage()
             let maxX = page.width - margin
             var y = margin
+            var figureNumber = 0
 
-            for line in DocLine.merge(rows: rows, texts: texts) {
+            for line in DocLine.merge(rows: rows, texts: texts, images: images) {
                 switch line {
+                case .figure(let img):
+                    // Centred, same share of the width as on your page; caption underneath.
+                    guard let picture = ImageStore.load(img.file) else { continue }
+                    let available = maxX - margin
+                    let w = available * min(1, max(0.1, img.width / max(pageWidth, 1)))
+                    var h = w * img.height / max(img.width, 1)
+                    if h > page.height - 2 * margin { h = page.height - 2 * margin }   // very tall: fit a page
+                    let drawW = h * img.width / max(img.height, 1)
+
+                    let caption = img.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var captionText: NSAttributedString?
+                    var captionH: CGFloat = 0
+                    if !caption.isEmpty {
+                        figureNumber += 1
+                        let style = NSMutableParagraphStyle()
+                        style.alignment = .center
+                        captionText = NSAttributedString(string: "Figure \(figureNumber): \(caption)", attributes: [
+                            .font: UIFont.italicSystemFont(ofSize: 11), .foregroundColor: UIColor.darkGray,
+                            .paragraphStyle: style,
+                        ])
+                        captionH = captionText!.boundingRect(with: CGSize(width: available, height: .greatestFiniteMagnitude),
+                                                             options: .usesLineFragmentOrigin, context: nil).integral.height + 6
+                    }
+
+                    if y + h + captionH > page.height - margin { ctx.beginPage(); y = margin }
+                    picture.draw(in: CGRect(x: margin + (available - drawW) / 2, y: y, width: drawW, height: h))
+                    y += h
+                    if let captionText {
+                        captionText.draw(with: CGRect(x: margin, y: y + 6, width: available, height: captionH),
+                                         options: .usesLineFragmentOrigin, context: nil)
+                        y += captionH
+                    }
+                    y += 22
+
                 case .text(let text):
                     let s = NSAttributedString(string: text, attributes: [
                         .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black,
@@ -260,7 +321,7 @@ struct LaTeXView: View {
     @ObservedObject var store: DrawingStore
 
     var body: some View {
-        if store.rows.isEmpty && !store.hasText {
+        if !store.hasContent {
             ContentUnavailableView("Nothing to show yet",
                                    systemImage: "function",
                                    description: Text("Write something in Handwriting mode."))

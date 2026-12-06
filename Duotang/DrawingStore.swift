@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PencilKit
 import Combine
 
@@ -29,6 +30,7 @@ final class DrawingStore: ObservableObject {
     private static let correctionsURL = docs.appendingPathComponent("corrections.json")
     private static let annotationsURL = docs.appendingPathComponent("annotations.drawing")
     private static let textURL = docs.appendingPathComponent("textboxes.json")
+    private static let imagesURL = docs.appendingPathComponent("images.json")
 
     /// Main ink: the only thing the model reads.
     @Published var drawing: PKDrawing {
@@ -42,6 +44,17 @@ final class DrawingStore: ObservableObject {
     @Published var textBoxes: [TextBox] {
         didSet { scheduleSave() }
     }
+    /// Images on the page (files live in Documents/images). Deleting one removes its file.
+    @Published var images: [ImageBox] {
+        didSet {
+            let gone = Set(oldValue.map(\.file)).subtracting(images.map(\.file))
+            for file in gone { ImageStore.delete(file) }
+            scheduleSave()
+        }
+    }
+
+    /// Anything for the LaTeX / PDF views to show.
+    var hasContent: Bool { !rows.isEmpty || hasText || !images.isEmpty }
 
     /// Width of the page in page points. The page zooms to fit the screen, so rotating the iPad
     /// scales the page instead of cutting writing off. Wider only for notes written before this existed.
@@ -94,6 +107,13 @@ final class DrawingStore: ObservableObject {
             textBoxes = []
         }
 
+        if let data = try? Data(contentsOf: Self.imagesURL),
+           let saved = try? JSONDecoder().decode([ImageBox].self, from: data) {
+            images = saved
+        } else {
+            images = []
+        }
+
         if let data = try? Data(contentsOf: Self.cacheURL),
            let saved = try? JSONDecoder().decode([String: String].self, from: data) {
             cache = saved
@@ -119,6 +139,7 @@ final class DrawingStore: ObservableObject {
         if !drawing.strokes.isEmpty { widest = max(widest, drawing.bounds.maxX) }
         if !annotations.strokes.isEmpty { widest = max(widest, annotations.bounds.maxX) }
         for t in textBoxes { widest = max(widest, t.x + t.width) }
+        for i in images { widest = max(widest, i.x + i.width) }
         pageWidth = max(PageMetrics.defaultWidth, widest + 40)
     }
 
@@ -126,6 +147,7 @@ final class DrawingStore: ObservableObject {
         drawing = PKDrawing()
         annotations = PKDrawing()
         textBoxes = []
+        images = []
         pageWidth = PageMetrics.defaultWidth
     }
 
@@ -154,6 +176,18 @@ final class DrawingStore: ObservableObject {
             drawing = PKDrawing(strokes: strokes)
             inkRevision += 1
         }
+    }
+
+    /// Adds a picked image, centred on `center` (page points), about half the page wide.
+    @discardableResult
+    func addImage(_ image: UIImage, center: CGPoint) -> Bool {
+        guard let file = ImageStore.save(image), image.size.width > 0 else { return false }
+        let width = min(360, pageWidth * 0.5)
+        let height = width * image.size.height / image.size.width
+        let x = min(max(16, center.x - width / 2), max(16, pageWidth - width - 16))
+        let y = max(16, center.y - height / 2)
+        images.append(ImageBox(file: file, x: x, y: y, width: width, height: height))
+        return true
     }
 
     func removeEmptyTextBoxes() {
@@ -208,8 +242,8 @@ final class DrawingStore: ObservableObject {
     }
 
     private func rebuildOutputs() {
-        latexSource = LaTeXDocument.source(rows: rows, texts: textBoxes)
-        let pdf = PDFBuilder.render(rows: rows, texts: textBoxes)
+        latexSource = LaTeXDocument.source(rows: rows, texts: textBoxes, images: images, pageWidth: pageWidth)
+        let pdf = PDFBuilder.render(rows: rows, texts: textBoxes, images: images, pageWidth: pageWidth)
         pdfData = pdf
 
         let tmp = FileManager.default.temporaryDirectory
@@ -224,13 +258,17 @@ final class DrawingStore: ObservableObject {
     /// Waits until you stop writing for half a second, then saves in the background.
     private func scheduleSave() {
         saveWork?.cancel()
-        let ink = drawing, notes = annotations, texts = textBoxes
+        let ink = drawing, notes = annotations, texts = textBoxes, pics = images
+        let picsURL = Self.imagesURL
         let inkURL = Self.drawingURL, notesURL = Self.annotationsURL, textURL = Self.textURL
         let work = DispatchWorkItem {
             try? ink.dataRepresentation().write(to: inkURL, options: .atomic)
             try? notes.dataRepresentation().write(to: notesURL, options: .atomic)
             if let data = try? JSONEncoder().encode(texts) {
                 try? data.write(to: textURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder().encode(pics) {
+                try? data.write(to: picsURL, options: .atomic)
             }
         }
         saveWork = work

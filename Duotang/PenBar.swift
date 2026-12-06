@@ -8,6 +8,13 @@ final class CanvasController: ObservableObject {
     weak var canvas: PKCanvasView?
     func undo() { canvas?.undoManager?.undo() }
     func redo() { canvas?.undoManager?.redo() }
+
+    /// Middle of what's on screen, in page points.
+    func visibleCenter() -> CGPoint? {
+        guard let c = canvas, c.zoomScale > 0 else { return nil }
+        return CGPoint(x: (c.contentOffset.x + c.bounds.width / 2) / c.zoomScale,
+                       y: (c.contentOffset.y + c.bounds.height / 2) / c.zoomScale)
+    }
 }
 
 extension UIColor {
@@ -112,7 +119,7 @@ struct PenBar: View {
             toolButton(.annotate, symbol: "pencil.tip.crop.circle", badge: nil, label: "Annotation pen")
             eraserButton(.annotateEraser, whole: $annotEraserWhole, badge: "pencil.tip.crop.circle",
                          label: "Annotation eraser")
-            toolButton(.text, symbol: "textformat", badge: nil, label: "Text box")
+            toolButton(.text, symbol: "textformat", badge: nil, label: "Text and images")
             toolButton(.lasso, symbol: "lasso", badge: nil, label: "Lasso")
             toolButton(.hand, symbol: "hand.point.up.left", badge: nil, label: "Scroll with Pencil")
 

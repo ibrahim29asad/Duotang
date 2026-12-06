@@ -1,5 +1,7 @@
 import SwiftUI
 import PencilKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 // MARK: - Modes
 
@@ -22,6 +24,9 @@ struct ContentView: View {
     @State private var focusedText: UUID?
     @State private var confirmClear = false
     @State private var barDrag: CGSize = .zero
+    @State private var photoItem: PhotosPickerItem?
+    @State private var importingImage = false
+    @State private var pickingPhoto = false
 
     @AppStorage("penColor3") private var penColorIndex = 0         // Ink (black or white)
     @AppStorage("annotColor2") private var annotColorIndex = 0     // Yellow
@@ -60,6 +65,26 @@ struct ContentView: View {
                         Task { await store.compile() }
                     }
                 }
+                // Opened from the screen, not from inside the menu (a picker inside a menu won't open).
+                .photosPicker(isPresented: $pickingPhoto, selection: $photoItem, matching: .images)
+                .onChange(of: photoItem) { _, item in
+                    guard let item else { return }
+                    Task {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let image = UIImage(data: data) {
+                            placeImage(image)
+                        }
+                        photoItem = nil
+                    }
+                }
+                .fileImporter(isPresented: $importingImage, allowedContentTypes: [.image]) { result in
+                    guard case .success(let url) = result else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+                        placeImage(image)
+                    }
+                }
                 // Ink is the opposite of the paper: flip black/white strokes when the paper changes.
                 .onAppear { store.matchInk(toDarkPaper: paperDark) }
                 .onChange(of: paperDark) { _, dark in store.matchInk(toDarkPaper: dark) }
@@ -79,6 +104,7 @@ struct ContentView: View {
                 ScrollingCanvas(drawing: $store.drawing,
                                 annotations: $store.annotations,
                                 textBoxes: $store.textBoxes,
+                                images: $store.images,
                                 tool: $tool,
                                 boxSelect: boxSelect,
                                 penColorIndex: penColorIndex,
@@ -93,6 +119,7 @@ struct ContentView: View {
                                     focusedText = id
                                     if id == nil { store.removeEmptyTextBoxes() }
                                 })
+                    .background(Color(uiColor: HandwritingPDF.paperColor(dark: paperDark)).ignoresSafeArea())
                     .ignoresSafeArea(edges: .bottom)
 
                 penBar
@@ -100,7 +127,7 @@ struct ContentView: View {
         case .latex:
             LaTeXView(store: store)
         case .pdf:
-            if let data = store.pdfData, !store.rows.isEmpty || store.hasText {
+            if let data = store.pdfData, store.hasContent {
                 PDFPreview(data: data)
             } else {
                 ContentUnavailableView("Nothing to show yet",
@@ -143,11 +170,20 @@ struct ContentView: View {
         }
     }
 
-    /// Builds the handwriting PDF (ink, text, annotations) and opens the share sheet.
+    /// Drops a picked image in the middle of what you're looking at, then switches to the
+    /// Text & images tool so you can move, resize or caption it straight away.
+    private func placeImage(_ image: UIImage) {
+        mode = .handwriting
+        let center = canvasController.visibleCenter() ?? CGPoint(x: store.pageWidth / 2, y: 200)
+        if store.addImage(image, center: center) { tool = .text }
+    }
+
+    /// Builds the handwriting PDF (ink, images, text, annotations) and opens the share sheet.
     private func shareHandwriting() {
         let data = HandwritingPDF.render(drawing: store.drawing,
                                          annotations: store.annotations,
                                          texts: store.textBoxes,
+                                         images: store.images,
                                          pageWidth: store.pageWidth,
                                          paperDark: paperDark)
         ShareSheet.share(data, named: "Notebook.pdf")
@@ -177,6 +213,17 @@ struct ContentView: View {
                     Label("Convert", systemImage: "function")
                 }
 
+                Menu {
+                    Button { pickingPhoto = true } label: {
+                        Label("From Photos", systemImage: "photo.on.rectangle")
+                    }
+                    Button { importingImage = true } label: {
+                        Label("From Files", systemImage: "folder")
+                    }
+                } label: {
+                    Label("Add image", systemImage: "photo.badge.plus")
+                }
+
                 Button(action: shareHandwriting) {
                     Label("Export handwriting as PDF", systemImage: "square.and.arrow.up")
                 }
@@ -196,7 +243,10 @@ struct ContentView: View {
                 }
             case .latex:
                 if let url = store.texURL {
-                    Button { ShareSheet.present(url) } label: {
+                    Button {
+                        // The .tex plus the image files it refers to, so it compiles as-is.
+                        ShareSheet.present([url] + store.images.map { ImageStore.url($0.file) })
+                    } label: {
                         Label("Export .tex", systemImage: "square.and.arrow.up")
                     }
                 }
