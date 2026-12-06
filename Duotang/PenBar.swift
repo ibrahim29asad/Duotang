@@ -9,6 +9,11 @@ final class CanvasController: ObservableObject {
     func undo() { canvas?.undoManager?.undo() }
     func redo() { canvas?.undoManager?.redo() }
 
+    /// Scrolls the page so page `k` (0-based) is at the top.
+    func scroll(toPage k: Int) {
+        (canvas as? NotebookCanvas)?.scrollTo(page: k)
+    }
+
     /// Middle of what's on screen, in page points.
     func visibleCenter() -> CGPoint? {
         guard let c = canvas, c.zoomScale > 0 else { return nil }

@@ -27,8 +27,7 @@ struct ImageBox: Codable, Identifiable, Equatable {
 /// Saves picked images as JPEGs in the app's Documents/images folder.
 enum ImageStore {
     static let folder: URL = {
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("images", isDirectory: true)
+        let url = AppFolders.root.appendingPathComponent("images", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }()
@@ -65,6 +64,17 @@ enum ImageStore {
         guard let image = UIImage(contentsOfFile: url(file).path) else { return nil }
         cache.setObject(image, forKey: file as NSString)
         return image
+    }
+
+    /// Copies an image file under a new name (pasted images get their own file).
+    static func duplicate(_ file: String) -> String? {
+        let name = "img-\(UUID().uuidString.prefix(8)).jpg"
+        do {
+            try FileManager.default.copyItem(at: url(file), to: url(name))
+            return name
+        } catch {
+            return nil
+        }
     }
 
     static func delete(_ file: String) {

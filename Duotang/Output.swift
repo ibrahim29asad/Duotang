@@ -97,7 +97,41 @@ enum LaTeXDocument {
     /// typed text as normal paragraphs. Compiles with pdflatex / Overleaf.
     static func source(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = [],
                        pageWidth: CGFloat = PageMetrics.defaultWidth) -> String {
-        let body = DocLine.merge(rows: rows, texts: texts, images: images).map { line -> String in
+        wrap(body(rows: rows, texts: texts, images: images, pageWidth: pageWidth))
+    }
+
+    /// Several sections in one document, each starting on a new page.
+    /// `blankBefore[i]` adds that many empty pages before section i (from the export screen).
+    static func document(sections: [LatexSection], pageWidth: CGFloat, blankBefore: [Int: Int] = [:],
+                         blankAfter: Int = 0) -> String {
+        var parts: [String] = []
+        for (i, section) in sections.enumerated() {
+            let blanks = String(repeating: "\\null\\clearpage\n", count: blankBefore[i] ?? 0)
+            parts.append(blanks + "% " + section.title + "\n"
+                         + body(rows: section.rows, texts: section.texts, images: section.images, pageWidth: pageWidth))
+        }
+        var all = parts.joined(separator: "\n\n\\clearpage\n\n")
+        if blankAfter > 0 { all += "\n\n\\clearpage\n" + String(repeating: "\\null\\clearpage\n", count: blankAfter) }
+        return wrap(all)
+    }
+
+    private static func wrap(_ body: String) -> String {
+        """
+        \\documentclass{article}
+        \\usepackage{amsmath,amssymb,graphicx}
+        \\begin{document}
+
+        \(body)
+
+        \\end{document}
+
+        """
+    }
+
+    /// The LaTeX for one section's lines (no preamble).
+    static func body(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox],
+                     pageWidth: CGFloat) -> String {
+        DocLine.merge(rows: rows, texts: texts, images: images).map { line -> String in
             switch line {
             case .math(let row, let left, let right):
                 var parts: [String] = []
@@ -118,17 +152,6 @@ enum LaTeXDocument {
                 return lines.joined(separator: "\n")
             }
         }.joined(separator: "\n\n")
-
-        return """
-        \\documentclass{article}
-        \\usepackage{amsmath,amssymb,graphicx}
-        \\begin{document}
-
-        \(body)
-
-        \\end{document}
-
-        """
     }
 
     /// Makes typed text safe inside LaTeX.
@@ -150,6 +173,28 @@ enum LaTeXDocument {
 // MARK: - PDF (rendered on the iPad, no TeX installation needed)
 
 enum PDFBuilder {
+    /// Each section on its own pages, one after another.
+    static func render(sections: [LatexSection], pageWidth: CGFloat) -> Data {
+        let out = PDFDocument()
+        for s in sections {
+            append(render(rows: s.rows, texts: s.texts, images: s.images, pageWidth: pageWidth), to: out)
+        }
+        return out.dataRepresentation() ?? Data()
+    }
+
+    /// One empty Letter page.
+    static func blankPage() -> Data {
+        UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in ctx.beginPage() }
+    }
+
+    /// Adds every page of a PDF to the end of another.
+    static func append(_ data: Data, to out: PDFDocument) {
+        guard let doc = PDFDocument(data: data) else { return }
+        for i in 0..<doc.pageCount {
+            if let p = doc.page(at: i)?.copy() as? PDFPage { out.insert(p, at: out.pageCount) }
+        }
+    }
+
     static let page = CGRect(x: 0, y: 0, width: 612, height: 792)   // US Letter
     static let margin: CGFloat = 54
     static let fontSize: CGFloat = 20
@@ -327,9 +372,10 @@ struct LaTeXView: View {
                                    description: Text("Write something in Handwriting mode."))
         } else {
             List {
-                if !store.rows.isEmpty {
-                    Section("Expressions — edit to fix a misread") {
-                        ForEach(store.rows.flatMap { $0 }) { block in
+                // One group per LaTeX section (each run of your written pages).
+                ForEach(store.sections.filter { !$0.rows.isEmpty }) { section in
+                    Section(section.title + " — edit to fix a misread") {
+                        ForEach(section.rows.flatMap { $0 }) { block in
                             BlockRow(block: block) { store.setLatex($0, for: block) }
                         }
                     }

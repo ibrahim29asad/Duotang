@@ -50,7 +50,19 @@ final class NotebookCanvas: PKCanvasView {
     var onTextResized: ((UUID, CGFloat) -> Void)?
     var onImageChanged: ((ImageBox) -> Void)?
     var onImageDeleted: ((UUID) -> Void)?
+    var onImageAdded: ((ImageBox) -> Void)?
+    var onTextDeleted: ((UUID) -> Void)?
     var onTextFocus: ((UUID?) -> Void)?
+    var onVisiblePage: ((Int) -> Void)?
+
+    /// The note's pages (written or attachment) and where attachment PDFs are kept.
+    var pages: [NotePage] = [.written()] {
+        didSet { if oldValue != pages { attachmentKeys = [:]; setNeedsLayout() } }
+    }
+    var attachmentFolder: URL?
+    private var attachmentViews: [Int: UIImageView] = [:]
+    private var attachmentKeys: [Int: String] = [:]
+    private var lastVisiblePage = -1
 
     /// How far you can zoom in past "page fits the screen width".
     static let maxZoom: CGFloat = 3
@@ -67,6 +79,7 @@ final class NotebookCanvas: PKCanvasView {
 
     private var config: CanvasConfig?
     private var textViews: [UUID: TextBoxView] = [:]
+    private var knownText: [UUID: TextBox] = [:]   // latest text box data, for copy
     private var imageViews: [UUID: ImageBoxView] = [:]
     private var pendingFocus: UUID?
 
@@ -108,6 +121,7 @@ final class NotebookCanvas: PKCanvasView {
         layer.addSublayer(selectionLayer)
         addGestureRecognizer(boxPan)
         addGestureRecognizer(textTap)
+        addInteraction(editMenu)
     }
 
     // MARK: Tools and paper
@@ -162,6 +176,78 @@ final class NotebookCanvas: PKCanvasView {
         super.layoutSubviews()
         fitPageToWidth()
         growIfNeeded()
+        updateAttachmentPages()
+        reportVisiblePage()
+    }
+
+    // MARK: Pages
+
+    /// Scrolls so page `k` is at the top.
+    func scrollTo(page k: Int) {
+        let pageH = PageMetrics.pageHeight(forWidth: pageWidth) * zoomScale
+        let maxY = max(contentSize.height - bounds.height + adjustedContentInset.bottom, -adjustedContentInset.top)
+        let y = min(max(CGFloat(k) * pageH - 8, -adjustedContentInset.top), maxY)
+        setContentOffset(CGPoint(x: contentOffset.x, y: y), animated: true)
+    }
+
+    private func reportVisiblePage() {
+        let pageH = PageMetrics.pageHeight(forWidth: pageWidth) * zoomScale
+        guard pageH > 0 else { return }
+        let middle = contentOffset.y + bounds.height / 2
+        let k = min(max(Int(middle / pageH), 0), max(pages.count - 1, 0))
+        if k != lastVisiblePage {
+            lastVisiblePage = k
+            onVisiblePage?(k)
+        }
+    }
+
+    /// Draws uploaded-PDF pages behind the ink — only those near the screen, to save memory.
+    private func updateAttachmentPages() {
+        guard let folder = attachmentFolder, pageWidth > 0 else { return }
+        let z = zoomScale
+        let pageH = PageMetrics.pageHeight(forWidth: pageWidth)
+        let screen = bounds.height / max(z, 0.01)
+        let near = CGRect(x: 0, y: contentOffset.y / max(z, 0.01) - screen, width: pageWidth, height: screen * 3)
+
+        for k in Array(attachmentViews.keys) where k >= pages.count || pages[k].isWritten {
+            attachmentViews[k]?.removeFromSuperview()
+            attachmentViews[k] = nil
+        }
+        for (k, page) in pages.enumerated() where !page.isWritten {
+            let slot = CGRect(x: 0, y: CGFloat(k) * pageH, width: pageWidth, height: pageH)
+            guard slot.intersects(near), let pdfPage = AttachmentStore.page(page, folder: folder) else {
+                attachmentViews[k]?.removeFromSuperview()
+                attachmentViews[k] = nil
+                attachmentKeys[k] = nil
+                continue
+            }
+            let v: UIImageView
+            if let existing = attachmentViews[k] {
+                v = existing
+            } else {
+                v = UIImageView()
+                v.isUserInteractionEnabled = false
+                v.layer.zPosition = -2              // under images and ink
+                addSubview(v)
+                sendSubviewToBack(v)
+                attachmentViews[k] = v
+            }
+            v.frame = CGRect(x: 0, y: slot.minY * z, width: slot.width * z, height: slot.height * z)
+
+            // Re-render when the zoom settles at a new level (stretch while pinching).
+            guard !isZooming else { continue }
+            let key = "\(page.id)@\(Int(z * 20))"
+            if attachmentKeys[k] != key {
+                attachmentKeys[k] = key
+                let size = slot.size
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = min(traitCollection.displayScale * z, 3)
+                format.opaque = false
+                v.image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                    AttachmentStore.draw(pdfPage, in: CGRect(origin: .zero, size: size), cg: ctx.cgContext)
+                }
+            }
+        }
     }
 
     /// The page fills the screen width; rotating just changes the zoom. You can pinch to zoom in
@@ -198,15 +284,9 @@ final class NotebookCanvas: PKCanvasView {
         let z = zoomScale
         guard bounds.width > 0, bounds.height > 0, z > 0, pageWidth > 0 else { return }
 
-        var bottom: CGFloat = 0
-        if !drawing.strokes.isEmpty { bottom = max(bottom, drawing.bounds.maxY) }
-        if !annotationCanvas.drawing.strokes.isEmpty { bottom = max(bottom, annotationCanvas.drawing.bounds.maxY) }
-        for v in textViews.values { bottom = max(bottom, v.pageRect.maxY) }
-        for v in imageViews.values { bottom = max(bottom, v.pageRect.maxY) }
-
+        // The page list decides the length (a fresh page is added for you as you fill the last one).
         let pageH = PageMetrics.pageHeight(forWidth: pageWidth)
-        let screen = bounds.height / max(baseZoom, 0.01)
-        let pages = max(1, ceil(max(bottom + screen, screen * 2) / pageH))
+        let pages = CGFloat(max(self.pages.count, 1))
         let target = CGSize(width: pageWidth * z, height: pages * pageH * z)
 
         if abs(contentSize.width - target.width) > 1 || abs(contentSize.height - target.height) > 1 {
@@ -276,6 +356,7 @@ final class NotebookCanvas: PKCanvasView {
             textViews[id] = nil
         }
         let typing = isTyping
+        knownText = Dictionary(uniqueKeysWithValues: boxes.map { ($0.id, $0) })
         for b in boxes {
             let v = textViews[b.id] ?? makeBox(b.id)
             v.apply(text: b.text, color: PenBar.color(b.colorIndex, dark: config?.paperDark ?? true),
@@ -358,9 +439,12 @@ final class NotebookCanvas: PKCanvasView {
 
     // MARK: Box / lasso select (moves ink, annotations, text and images together)
 
-    private lazy var boxPan: UIPanGestureRecognizer = {
-        let g = UIPanGestureRecognizer(target: self, action: #selector(handleBoxPan(_:)))
-        g.maximumNumberOfTouches = 1
+    /// Starts the moment the Pencil touches (a pan waits for ~10 pt of movement first),
+    /// and doubles as the "tap" that brings up the Cut / Copy / Paste menu.
+    private lazy var boxPan: UILongPressGestureRecognizer = {
+        let g = UILongPressGestureRecognizer(target: self, action: #selector(handleSelect(_:)))
+        g.minimumPressDuration = 0
+        g.allowableMovement = .greatestFiniteMagnitude
         #if !targetEnvironment(simulator)
         g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]   // finger still scrolls
         #endif
@@ -384,13 +468,29 @@ final class NotebookCanvas: PKCanvasView {
         case move(last: CGPoint)
     }
     private var drag: Drag?
+    private var pressStart: CGPoint = .zero
+    private var pressMoved = false
+
     private var selectedInk: [Int] = []
     private var selectedAnnot: [Int] = []
     private var selectedText: [UUID] = []
     private var selectedImages: [UUID] = []
     private var selectionRect: CGRect?   // page points
+    private var hasSelection: Bool {
+        !selectedInk.isEmpty || !selectedAnnot.isEmpty || !selectedText.isEmpty || !selectedImages.isEmpty
+    }
+
+    // While dragging, the selected ink is lifted out and shown as one picture, so the drag is smooth.
+    private var moveOverlay: UIImageView?
+    private var liftedInk: [PKStroke] = []
+    private var liftedAnnot: [PKStroke] = []
+    private var moveTotal: CGPoint = .zero
+
+    private lazy var editMenu = UIEditMenuInteraction(delegate: self)
+    private var pastePoint: CGPoint?   // page points: where Paste puts things
 
     func clearSelection() {
+        if moveOverlay != nil { finishMove() }
         selectedInk = []
         selectedAnnot = []
         selectedText = []
@@ -398,19 +498,29 @@ final class NotebookCanvas: PKCanvasView {
         selectionRect = nil
         drag = nil
         selectionLayer.path = nil
+        editMenu.dismissMenu()
     }
 
-    @objc private func handleBoxPan(_ g: UIPanGestureRecognizer) {
+    @objc private func handleSelect(_ g: UILongPressGestureRecognizer) {
         let p = pagePoint(g)
         switch g.state {
         case .began:
-            if let rect = selectionRect, rect.contains(p) {
-                drag = .move(last: p)
-            } else {
-                clearSelection()
-                drag = (config?.lasso ?? false) ? .lasso(points: [p]) : .rubberBand(origin: p)
-            }
+            pressStart = p
+            pressMoved = false
+            editMenu.dismissMenu()
+            if let rect = selectionRect, rect.contains(p) { drag = .move(last: p) } else { drag = nil }
+
         case .changed:
+            if !pressMoved {
+                guard hypot(p.x - pressStart.x, p.y - pressStart.y) > 3 else { return }   // still a tap
+                pressMoved = true
+                if case .move = drag {
+                    liftSelection()
+                } else {
+                    clearSelection()
+                    drag = (config?.lasso ?? false) ? .lasso(points: [pressStart]) : .rubberBand(origin: pressStart)
+                }
+            }
             switch drag {
             case .rubberBand(let o):
                 showSelection(CGRect(x: o.x, y: o.y, width: p.x - o.x, height: p.y - o.y).standardized)
@@ -419,36 +529,46 @@ final class NotebookCanvas: PKCanvasView {
                 drag = .lasso(points: points)
                 showLasso(points)
             case .move(let last):
-                moveSelection(by: CGPoint(x: p.x - last.x, y: p.y - last.y))
+                dragSelection(by: CGPoint(x: p.x - last.x, y: p.y - last.y))
                 drag = .move(last: p)
             case nil:
                 break
             }
+
         case .ended:
+            guard pressMoved else {
+                drag = nil
+                tapped(at: p)
+                return
+            }
             switch drag {
             case .rubberBand(let o):
-                drag = nil
                 select(in: CGRect(x: o.x, y: o.y, width: p.x - o.x, height: p.y - o.y).standardized)
             case .lasso(let points):
-                drag = nil
                 selectInside(lasso: points + [p])
             case .move:
-                drag = nil
-                if !selectedInk.isEmpty { onDrawingEdited?(drawing) }
-                if !selectedAnnot.isEmpty { onAnnotationsEdited?(annotationCanvas.drawing) }
-                for id in selectedText {
-                    if let v = textViews[id] { onTextMoved?(id, v.pageOrigin) }
-                }
-                for id in selectedImages {
-                    if let v = imageViews[id] { onImageChanged?(v.box) }
-                }
-                growIfNeeded()
+                finishMove()
             case nil:
                 break
             }
-        default:
+            drag = nil
+            if hasSelection, let r = selectionRect { showMenu(at: CGPoint(x: r.midX, y: r.minY), paste: nil) }
+
+        default:   // cancelled / failed
+            if moveOverlay != nil { finishMove() }
             drag = nil
         }
+    }
+
+    /// Tap inside the selection: show the menu again. Tap elsewhere: drop the selection,
+    /// and offer Paste there if something was copied.
+    private func tapped(at p: CGPoint) {
+        if let rect = selectionRect, rect.contains(p), hasSelection {
+            showMenu(at: CGPoint(x: rect.midX, y: rect.minY), paste: nil)
+            return
+        }
+        clearSelection()
+        if LassoClipboard.shared.hasContent { showMenu(at: p, paste: p) }
     }
 
     private func select(in rect: CGRect) {
@@ -476,38 +596,199 @@ final class NotebookCanvas: PKCanvasView {
         selectedAnnot = annot.indices.filter { test(annot[$0]) }
         selectedText = textViews.filter { textTest($0.value.pageRect) }.map(\.key)
         selectedImages = imageViews.filter { textTest($0.value.pageRect) }.map(\.key)
+        updateSelectionRect()
+    }
 
+    private func updateSelectionRect() {
+        let ink = drawing.strokes
+        let annot = annotationCanvas.drawing.strokes
         var bounds = CGRect.null
-        for i in selectedInk { bounds = bounds.union(ink[i].renderBounds) }
-        for i in selectedAnnot { bounds = bounds.union(annot[i].renderBounds) }
+        for i in selectedInk where i < ink.count { bounds = bounds.union(ink[i].renderBounds) }
+        for i in selectedAnnot where i < annot.count { bounds = bounds.union(annot[i].renderBounds) }
         for id in selectedText { if let v = textViews[id] { bounds = bounds.union(v.pageRect) } }
         for id in selectedImages { if let v = imageViews[id] { bounds = bounds.union(v.pageRect) } }
-
-        guard !bounds.isNull else { clearSelection(); return }
+        guard !bounds.isNull else {
+            selectionRect = nil
+            selectionLayer.path = nil
+            return
+        }
         selectionRect = bounds.insetBy(dx: -8, dy: -8)
         showSelection(selectionRect!)
     }
 
-    private func moveSelection(by d: CGPoint) {
-        let shift = CGAffineTransform(translationX: d.x, y: d.y)
-        if !selectedInk.isEmpty {
-            var strokes = drawing.strokes
-            for i in selectedInk where i < strokes.count {
-                strokes[i].transform = strokes[i].transform.concatenating(shift)
+    // MARK: Smooth dragging
+
+    /// Takes the selected strokes out of the drawings and shows them as a single picture.
+    private func liftSelection() {
+        moveTotal = .zero
+        let ink = drawing.strokes
+        let annot = annotationCanvas.drawing.strokes
+        liftedInk = selectedInk.filter { $0 < ink.count }.map { ink[$0] }
+        liftedAnnot = selectedAnnot.filter { $0 < annot.count }.map { annot[$0] }
+        let bounds = (liftedInk + liftedAnnot).reduce(CGRect.null) { $0.union($1.renderBounds) }
+        guard !bounds.isNull else { return }
+
+        let z = zoomScale
+        let scale = traitCollection.displayScale * z
+        var picture = UIImage()
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            let inkImage = PKDrawing(strokes: liftedInk).image(from: bounds, scale: scale)
+            let annotImage = PKDrawing(strokes: liftedAnnot).image(from: bounds, scale: scale)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            picture = UIGraphicsImageRenderer(size: bounds.size, format: format).image { _ in
+                let r = CGRect(origin: .zero, size: bounds.size)
+                inkImage.draw(in: r)
+                annotImage.draw(in: r)
             }
-            drawing.strokes = strokes
         }
-        if !selectedAnnot.isEmpty {
-            var strokes = annotationCanvas.drawing.strokes
-            for i in selectedAnnot where i < strokes.count {
-                strokes[i].transform = strokes[i].transform.concatenating(shift)
-            }
-            annotationCanvas.drawing.strokes = strokes
+        let overlay = UIImageView(image: picture)
+        overlay.frame = CGRect(x: bounds.minX * z, y: bounds.minY * z, width: bounds.width * z, height: bounds.height * z)
+        overlay.layer.zPosition = 20
+        addSubview(overlay)
+        moveOverlay = overlay
+
+        let liftInk = Set(selectedInk), liftAnnot = Set(selectedAnnot)
+        if !liftInk.isEmpty {
+            drawing.strokes = ink.indices.filter { !liftInk.contains($0) }.map { ink[$0] }
         }
+        if !liftAnnot.isEmpty {
+            annotationCanvas.drawing.strokes = annot.indices.filter { !liftAnnot.contains($0) }.map { annot[$0] }
+        }
+    }
+
+    /// Moves the picture (and any text / images) — no drawing rewrites while you drag.
+    private func dragSelection(by d: CGPoint) {
+        moveTotal.x += d.x
+        moveTotal.y += d.y
+        let z = zoomScale
+        moveOverlay?.frame.origin.x += d.x * z
+        moveOverlay?.frame.origin.y += d.y * z
         for id in selectedText { textViews[id]?.move(by: d) }
         for id in selectedImages { imageViews[id]?.move(by: d) }
         selectionRect = selectionRect?.offsetBy(dx: d.x, dy: d.y)
         if let r = selectionRect { showSelection(r) }
+    }
+
+    /// Puts the strokes back at their new place, once, and tells SwiftUI.
+    private func finishMove() {
+        let shift = CGAffineTransform(translationX: moveTotal.x, y: moveTotal.y)
+        func moved(_ s: PKStroke) -> PKStroke {
+            var s = s
+            s.transform = s.transform.concatenating(shift)
+            return s
+        }
+        if !liftedInk.isEmpty {
+            let start = drawing.strokes.count
+            drawing.strokes.append(contentsOf: liftedInk.map(moved))
+            selectedInk = Array(start..<(start + liftedInk.count))
+            onDrawingEdited?(drawing)
+        }
+        if !liftedAnnot.isEmpty {
+            let start = annotationCanvas.drawing.strokes.count
+            annotationCanvas.drawing.strokes.append(contentsOf: liftedAnnot.map(moved))
+            selectedAnnot = Array(start..<(start + liftedAnnot.count))
+            onAnnotationsEdited?(annotationCanvas.drawing)
+        }
+        for id in selectedText { if let v = textViews[id] { onTextMoved?(id, v.pageOrigin) } }
+        for id in selectedImages { if let v = imageViews[id] { onImageChanged?(v.box) } }
+        moveOverlay?.removeFromSuperview()
+        moveOverlay = nil
+        liftedInk = []
+        liftedAnnot = []
+        moveTotal = .zero
+        growIfNeeded()
+    }
+
+    // MARK: Cut / Copy / Duplicate / Delete / Paste
+
+    private func showMenu(at pagePoint: CGPoint, paste: CGPoint?) {
+        pastePoint = paste
+        let z = zoomScale
+        editMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil,
+                                                               sourcePoint: CGPoint(x: pagePoint.x * z, y: pagePoint.y * z)))
+    }
+
+    private func copySelection() {
+        let clip = LassoClipboard.shared
+        let ink = drawing.strokes
+        let annot = annotationCanvas.drawing.strokes
+        clip.ink = selectedInk.filter { $0 < ink.count }.map { ink[$0] }
+        clip.annot = selectedAnnot.filter { $0 < annot.count }.map { annot[$0] }
+        clip.texts = selectedText.compactMap { id -> TextBox? in
+            guard var box = knownText[id], let v = textViews[id] else { return nil }
+            box.x = v.pageOrigin.x
+            box.y = v.pageOrigin.y
+            return box
+        }
+        clip.images = selectedImages.compactMap { imageViews[$0]?.box }
+        clip.bounds = selectionRect ?? .null
+    }
+
+    private func deleteSelection() {
+        let dropInk = Set(selectedInk), dropAnnot = Set(selectedAnnot)
+        if !dropInk.isEmpty {
+            let ink = drawing.strokes
+            drawing.strokes = ink.indices.filter { !dropInk.contains($0) }.map { ink[$0] }
+            onDrawingEdited?(drawing)
+        }
+        if !dropAnnot.isEmpty {
+            let annot = annotationCanvas.drawing.strokes
+            annotationCanvas.drawing.strokes = annot.indices.filter { !dropAnnot.contains($0) }.map { annot[$0] }
+            onAnnotationsEdited?(annotationCanvas.drawing)
+        }
+        for id in selectedText { onTextDeleted?(id) }
+        for id in selectedImages { onImageDeleted?(id) }
+        clearSelection()
+    }
+
+    /// Pastes what's on the lasso clipboard with its top-left corner at `point`, and selects it.
+    private func paste(at point: CGPoint) {
+        let clip = LassoClipboard.shared
+        guard clip.hasContent, !clip.bounds.isNull else { return }
+        clearSelection()
+        let dx = point.x - clip.bounds.minX, dy = point.y - clip.bounds.minY
+        let shift = CGAffineTransform(translationX: dx, y: dy)
+        func moved(_ s: PKStroke) -> PKStroke {
+            var s = s
+            s.transform = s.transform.concatenating(shift)
+            return s
+        }
+
+        if !clip.ink.isEmpty {
+            let start = drawing.strokes.count
+            drawing.strokes.append(contentsOf: clip.ink.map(moved))
+            selectedInk = Array(start..<(start + clip.ink.count))
+            onDrawingEdited?(drawing)
+        }
+        if !clip.annot.isEmpty {
+            let start = annotationCanvas.drawing.strokes.count
+            annotationCanvas.drawing.strokes.append(contentsOf: clip.annot.map(moved))
+            selectedAnnot = Array(start..<(start + clip.annot.count))
+            onAnnotationsEdited?(annotationCanvas.drawing)
+        }
+        for t in clip.texts {
+            var box = t
+            box.id = UUID()
+            box.x += dx
+            box.y += dy
+            selectedText.append(box.id)
+            onTextCreated?(box)
+        }
+        for img in clip.images {
+            guard let file = ImageStore.duplicate(img.file) else { continue }   // each copy owns its file
+            var box = img
+            box.id = UUID()
+            box.file = file
+            box.x += dx
+            box.y += dy
+            selectedImages.append(box.id)
+            onImageAdded?(box)
+        }
+
+        selectionRect = clip.bounds.offsetBy(dx: dx, dy: dy)
+        showSelection(selectionRect!)
+        growIfNeeded()
     }
 
     private func showLasso(_ points: [CGPoint]) {
@@ -524,6 +805,50 @@ final class NotebookCanvas: PKCanvasView {
         let r = CGRect(x: pageRect.minX * z, y: pageRect.minY * z, width: pageRect.width * z, height: pageRect.height * z)
         selectionLayer.path = UIBezierPath(roundedRect: r, cornerRadius: 6).cgPath
     }
+}
+
+extension NotebookCanvas: UIEditMenuInteractionDelegate {
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction,
+                             menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+        var actions: [UIMenuElement] = []
+        if hasSelection && pastePoint == nil {
+            actions.append(UIAction(title: "Cut", image: UIImage(systemName: "scissors")) { [weak self] _ in
+                self?.copySelection()
+                self?.deleteSelection()
+            })
+            actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+                self?.copySelection()
+            })
+            actions.append(UIAction(title: "Duplicate", image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in
+                guard let self, let r = self.selectionRect else { return }
+                self.copySelection()
+                self.paste(at: CGPoint(x: r.minX + 24, y: r.minY + 24))
+            })
+            actions.append(UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                self?.deleteSelection()
+            })
+        }
+        if let p = pastePoint, LassoClipboard.shared.hasContent {
+            actions.append(UIAction(title: "Paste", image: UIImage(systemName: "doc.on.clipboard")) { [weak self] _ in
+                self?.paste(at: p)
+            })
+        }
+        return actions.isEmpty ? nil : UIMenu(children: actions)
+    }
+}
+
+/// What the lasso last copied (ink, annotations, text boxes, images). Shared across notes,
+/// so you can copy in one note and paste in another.
+@MainActor
+final class LassoClipboard {
+    static let shared = LassoClipboard()
+    var ink: [PKStroke] = []
+    var annot: [PKStroke] = []
+    var texts: [TextBox] = []
+    var images: [ImageBox] = []
+    var bounds: CGRect = .null
+    var hasContent: Bool { !ink.isEmpty || !annot.isEmpty || !texts.isEmpty || !images.isEmpty }
 }
 
 // MARK: - Text box
@@ -710,9 +1035,12 @@ struct ScrollingCanvas: UIViewRepresentable {
     var annotEraserWhole: Bool
     var paperDark: Bool
     var pageWidth: CGFloat
-    var inkRevision: Int        // bumps when the app rewrites the ink itself (e.g. Ink colour flip)
+    var inkRevision: Int        // bumps when the app rewrites the ink itself (e.g. Ink colour flip, page insert)
+    var pages: [NotePage]
+    var attachmentFolder: URL
     var controller: CanvasController
     var onTextFocus: (UUID?) -> Void
+    var onVisiblePage: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -721,6 +1049,8 @@ struct ScrollingCanvas: UIViewRepresentable {
         let canvas = NotebookCanvas()
         canvas.setUp()
         canvas.pageWidth = pageWidth
+        canvas.attachmentFolder = attachmentFolder
+        canvas.pages = pages
         canvas.drawing = drawing
         canvas.annotationCanvas.drawing = annotations
         canvas.delegate = context.coordinator
@@ -750,6 +1080,11 @@ struct ScrollingCanvas: UIViewRepresentable {
         canvas.onImageDeleted = { [weak co] id in
             co?.parent.images.removeAll { $0.id == id }
         }
+        canvas.onImageAdded = { [weak co] box in co?.parent.images.append(box) }
+        canvas.onVisiblePage = { [weak co] k in
+            DispatchQueue.main.async { co?.parent.onVisiblePage(k) }
+        }
+        canvas.onTextDeleted = { [weak co] id in co?.parent.textBoxes.removeAll { $0.id == id } }
         canvas.onTextFocus = { [weak co] id in
             DispatchQueue.main.async { co?.parent.onTextFocus(id) }   // may fire during a SwiftUI update
         }
@@ -767,15 +1102,18 @@ struct ScrollingCanvas: UIViewRepresentable {
         let co = context.coordinator
         co.parent = self
         canvas.pageWidth = pageWidth
+        canvas.attachmentFolder = attachmentFolder
+        canvas.pages = pages
 
         // Only push changes that came from outside the canvas (Clear, etc.)
         co.isPushing = true
-        if canvas.drawing.strokes.count != drawing.strokes.count || co.inkRevision != inkRevision {
-            co.inkRevision = inkRevision
+        let rewritten = co.inkRevision != inkRevision
+        co.inkRevision = inkRevision
+        if canvas.drawing.strokes.count != drawing.strokes.count || rewritten {
             canvas.clearSelection()
             canvas.drawing = drawing
         }
-        if canvas.annotationCanvas.drawing.strokes.count != annotations.strokes.count {
+        if canvas.annotationCanvas.drawing.strokes.count != annotations.strokes.count || rewritten {
             canvas.clearSelection()
             canvas.annotationCanvas.drawing = annotations
         }
@@ -812,6 +1150,11 @@ struct ScrollingCanvas: UIViewRepresentable {
         // Pinch zoom on the page: keep the overlays in step.
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             (scrollView as? NotebookCanvas)?.zoomDidChange()
+        }
+
+        // Re-draw attachment pages sharply once a pinch finishes.
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            scrollView.setNeedsLayout()
         }
 
         // iPadOS 17.5 and later

@@ -22,27 +22,68 @@ struct TextBox: Codable, Identifiable, Equatable {
     var colorIndex: Int
 }
 
+/// One run of your own written pages. Each run is its own LaTeX section: an attachment in
+/// between starts a fresh section.
+struct LatexSection: Identifiable {
+    let id: Int                     // 1, 2, 3 …
+    let pages: ClosedRange<Int>     // 0-based page indices
+    var rows: [[MathBlock]]
+    var texts: [TextBox]
+    var images: [ImageBox]
+
+    var isEmpty: Bool {
+        rows.isEmpty && images.isEmpty
+            && texts.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+    var title: String {
+        pages.count == 1
+            ? "Section \(id) · page \(pages.lowerBound + 1)"
+            : "Section \(id) · pages \(pages.lowerBound + 1)–\(pages.upperBound + 1)"
+    }
+}
+
 @MainActor
 final class DrawingStore: ObservableObject {
-    private static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    private static let drawingURL = docs.appendingPathComponent("notebook.drawing")
-    private static let cacheURL = docs.appendingPathComponent("recognitions.json")
-    private static let correctionsURL = docs.appendingPathComponent("corrections.json")
-    private static let annotationsURL = docs.appendingPathComponent("annotations.drawing")
-    private static let textURL = docs.appendingPathComponent("textboxes.json")
-    private static let imagesURL = docs.appendingPathComponent("images.json")
+    /// File names inside a note's folder (the same names the original single notebook used).
+    enum Files {
+        static let drawing = "notebook.drawing"
+        static let cache = "recognitions.json"
+        static let corrections = "corrections.json"
+        static let annotations = "annotations.drawing"
+        static let text = "textboxes.json"
+        static let images = "images.json"
+        static let pages = "pages.json"
+        static let attachments = "attachments"
+        static let all = [drawing, cache, corrections, annotations, text, images]
+    }
+
+    /// This note's folder (Documents/Notes/<id>).
+    let directory: URL
+    let noteID: UUID
+    private var drawingURL: URL { directory.appendingPathComponent(Files.drawing) }
+    private var cacheURL: URL { directory.appendingPathComponent(Files.cache) }
+    private var correctionsURL: URL { directory.appendingPathComponent(Files.corrections) }
+    private var annotationsURL: URL { directory.appendingPathComponent(Files.annotations) }
+    private var textURL: URL { directory.appendingPathComponent(Files.text) }
+    private var imagesURL: URL { directory.appendingPathComponent(Files.images) }
+    private var pagesURL: URL { directory.appendingPathComponent(Files.pages) }
+    /// Uploaded PDFs used by this note's attachment pages.
+    var attachmentsFolder: URL { directory.appendingPathComponent(Files.attachments, isDirectory: true) }
+
+    /// Something changed since the note was opened (the library then refreshes its preview).
+    private(set) var isDirty = false
 
     /// Main ink: the only thing the model reads.
     @Published var drawing: PKDrawing {
-        didSet { scheduleSave() }
+        didSet { scheduleSave(); ensureTrailingPage() }
     }
     /// Annotation layer (blue/red): drawn on top, never read by the model or put in the LaTeX.
     @Published var annotations: PKDrawing {
-        didSet { scheduleSave() }
+        didSet { scheduleSave(); ensureTrailingPage() }
     }
     /// Typed text boxes: included in the LaTeX and PDF as normal text.
     @Published var textBoxes: [TextBox] {
-        didSet { scheduleSave() }
+        didSet { scheduleSave(); ensureTrailingPage() }
     }
     /// Images on the page (files live in Documents/images). Deleting one removes its file.
     @Published var images: [ImageBox] {
@@ -50,11 +91,20 @@ final class DrawingStore: ObservableObject {
             let gone = Set(oldValue.map(\.file)).subtracting(images.map(\.file))
             for file in gone { ImageStore.delete(file) }
             scheduleSave()
+            ensureTrailingPage()
         }
     }
 
+    /// The note's pages in order: your written pages and pages from uploaded PDFs.
+    @Published private(set) var pages: [NotePage] = [] {
+        didSet { scheduleSave() }
+    }
+
+    /// Goes up on every change (the page side bar redraws its previews from this).
+    @Published private(set) var contentRevision = 0
+
     /// Anything for the LaTeX / PDF views to show.
-    var hasContent: Bool { !rows.isEmpty || hasText || !images.isEmpty }
+    var hasContent: Bool { sections.contains { !$0.isEmpty } }
 
     /// Width of the page in page points. The page zooms to fit the screen, so rotating the iPad
     /// scales the page instead of cutting writing off. Wider only for notes written before this existed.
@@ -67,8 +117,10 @@ final class DrawingStore: ObservableObject {
         textBoxes.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    /// Expressions in reading order: rows top→bottom, each row left→right.
-    @Published private(set) var rows: [[MathBlock]] = []
+    /// LaTeX sections (one per run of written pages), filled in by `compile()`.
+    @Published private(set) var sections: [LatexSection] = []
+    /// Every expression, all sections, in reading order.
+    var rows: [[MathBlock]] { sections.flatMap(\.rows) }
     @Published private(set) var latexSource = ""
     @Published private(set) var pdfData: Data?
     @Published private(set) var isCompiling = false
@@ -85,43 +137,47 @@ final class DrawingStore: ObservableObject {
     private let recognizer: any MathRecognizer
     private var saveWork: DispatchWorkItem?
 
-    init() {
-        if let data = try? Data(contentsOf: Self.drawingURL),
+    init(directory: URL, noteID: UUID) {
+        self.directory = directory
+        self.noteID = noteID
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.drawing)),
            let saved = try? PKDrawing(data: data) {
             drawing = saved
         } else {
             drawing = PKDrawing()
         }
 
-        if let data = try? Data(contentsOf: Self.annotationsURL),
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.annotations)),
            let saved = try? PKDrawing(data: data) {
             annotations = saved
         } else {
             annotations = PKDrawing()
         }
 
-        if let data = try? Data(contentsOf: Self.textURL),
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.text)),
            let saved = try? JSONDecoder().decode([TextBox].self, from: data) {
             textBoxes = saved
         } else {
             textBoxes = []
         }
 
-        if let data = try? Data(contentsOf: Self.imagesURL),
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.images)),
            let saved = try? JSONDecoder().decode([ImageBox].self, from: data) {
             images = saved
         } else {
             images = []
         }
 
-        if let data = try? Data(contentsOf: Self.cacheURL),
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.cache)),
            let saved = try? JSONDecoder().decode([String: String].self, from: data) {
             cache = saved
         } else {
             cache = [:]
         }
 
-        if let data = try? Data(contentsOf: Self.correctionsURL),
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.corrections)),
            let saved = try? JSONDecoder().decode([String: String].self, from: data) {
             corrections = saved
         } else {
@@ -141,6 +197,21 @@ final class DrawingStore: ObservableObject {
         for t in textBoxes { widest = max(widest, t.x + t.width) }
         for i in images { widest = max(widest, i.x + i.width) }
         pageWidth = max(PageMetrics.defaultWidth, widest + 40)
+
+        // Pages: saved list, or (notes made before pages existed) enough written pages for the content.
+        if let data = try? Data(contentsOf: directory.appendingPathComponent(Files.pages)),
+           let saved = try? JSONDecoder().decode([NotePage].self, from: data), !saved.isEmpty {
+            pages = saved
+        } else {
+            var bottom: CGFloat = 0
+            if !drawing.strokes.isEmpty { bottom = max(bottom, drawing.bounds.maxY) }
+            if !annotations.strokes.isEmpty { bottom = max(bottom, annotations.bounds.maxY) }
+            for t in textBoxes { bottom = max(bottom, t.y + 60) }
+            for i in images { bottom = max(bottom, i.fullRect.maxY) }
+            let count = max(1, Int(ceil(bottom / PageMetrics.pageHeight(forWidth: pageWidth))))
+            pages = (0..<count).map { _ in .written() }
+        }
+        ensureTrailingPage()
     }
 
     func clearPage() {
@@ -149,14 +220,17 @@ final class DrawingStore: ObservableObject {
         textBoxes = []
         images = []
         pageWidth = PageMetrics.defaultWidth
+        pages = [.written()]
     }
 
     /// "Ink" is black on light paper and white on dark paper. When the paper flips, flip existing
     /// black/white strokes to match. Other colours are left alone. Remembers which paper the ink
     /// was last matched to, so it only runs when the paper actually changed.
     func matchInk(toDarkPaper dark: Bool) {
-        let key = "inkMatchesDarkPaper"
-        let current = UserDefaults.standard.object(forKey: key) as? Bool ?? true   // notes so far were on dark paper
+        let key = "inkMatchesDarkPaper-\(noteID.uuidString)"
+        let current = UserDefaults.standard.object(forKey: key) as? Bool
+            ?? UserDefaults.standard.object(forKey: "inkMatchesDarkPaper") as? Bool   // the original notebook
+            ?? true
         guard current != dark else { return }
         UserDefaults.standard.set(dark, forKey: key)
 
@@ -190,6 +264,89 @@ final class DrawingStore: ObservableObject {
         return true
     }
 
+    // MARK: Pages
+
+    private var pageHeight: CGFloat { PageMetrics.pageHeight(forWidth: pageWidth) }
+
+    /// Runs of consecutive written pages (each becomes one LaTeX section).
+    var writtenRuns: [ClosedRange<Int>] {
+        var runs: [ClosedRange<Int>] = []
+        var start: Int?
+        for (i, p) in pages.enumerated() {
+            if p.isWritten {
+                if start == nil { start = i }
+            } else if let s = start {
+                runs.append(s...(i - 1))
+                start = nil
+            }
+        }
+        if let s = start { runs.append(s...(pages.count - 1)) }
+        return runs
+    }
+
+    /// Which LaTeX section a written page belongs to (1-based), nil for attachment pages.
+    func sectionNumber(forPage index: Int) -> Int? {
+        writtenRuns.firstIndex { $0.contains(index) }.map { $0 + 1 }
+    }
+
+    /// Inserts pages before `index`, pushing everything from there down to make room.
+    func insertPages(_ new: [NotePage], at index: Int) {
+        guard !new.isEmpty else { return }
+        let at = min(max(index, 0), pages.count)
+        shiftContent(from: CGFloat(at) * pageHeight, by: CGFloat(new.count) * pageHeight)
+        pages.insert(contentsOf: new, at: at)
+    }
+
+    /// Deletes a page and everything on it, pulling the pages below it up.
+    func deletePage(at index: Int) {
+        guard pages.indices.contains(index) else { return }
+        let top = CGFloat(index) * pageHeight, bottom = top + pageHeight
+        func on(_ y: CGFloat) -> Bool { y >= top && y < bottom }
+
+        drawing = PKDrawing(strokes: drawing.strokes.filter { !on($0.renderBounds.midY) })
+        annotations = PKDrawing(strokes: annotations.strokes.filter { !on($0.renderBounds.midY) })
+        textBoxes.removeAll { on($0.y + 10) }
+        images.removeAll { on($0.imageRect.midY) }
+        shiftContent(from: bottom, by: -pageHeight)
+        pages.remove(at: index)
+        if pages.isEmpty { pages = [.written()] }
+    }
+
+    /// Adds an uploaded PDF's pages before `index`. Returns false if the file couldn't be read.
+    @discardableResult
+    func insertPDF(from url: URL, at index: Int) -> Bool {
+        guard let imported = AttachmentStore.importPDF(from: url, into: attachmentsFolder) else { return false }
+        insertPages((0..<imported.pages).map { NotePage.attachment(imported.file, page: $0) }, at: index)
+        return true
+    }
+
+    /// Moves everything at or below `y` by `dy` (ink keeps its identity, so LaTeX fixes stay).
+    private func shiftContent(from y: CGFloat, by dy: CGFloat) {
+        let shift = CGAffineTransform(translationX: 0, y: dy)
+        func moved(_ s: PKStroke) -> PKStroke {
+            guard s.renderBounds.midY >= y else { return s }
+            var s = s
+            s.transform = s.transform.concatenating(shift)
+            return s
+        }
+        drawing = PKDrawing(strokes: drawing.strokes.map(moved))
+        annotations = PKDrawing(strokes: annotations.strokes.map(moved))
+        textBoxes = textBoxes.map { t in var t = t; if t.y + 10 >= y { t.y += dy }; return t }
+        images = images.map { i in var i = i; if i.imageRect.midY >= y { i.y += dy }; return i }
+        inkRevision += 1
+    }
+
+    /// Like Notability: once you use the last written page, a fresh one appears after it.
+    private func ensureTrailingPage() {
+        guard let last = pages.last, last.isWritten else { return }
+        let top = CGFloat(pages.count - 1) * pageHeight + pageHeight * 0.1
+        let used = drawing.strokes.contains { $0.renderBounds.maxY > top }
+            || annotations.strokes.contains { $0.renderBounds.maxY > top }
+            || textBoxes.contains { $0.y + 20 > top }
+            || images.contains { $0.imageRect.maxY > top }
+        if used { pages.append(.written()) }
+    }
+
     func removeEmptyTextBoxes() {
         let kept = textBoxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if kept.count != textBoxes.count { textBoxes = kept }
@@ -202,28 +359,42 @@ final class DrawingStore: ObservableObject {
         defer { isCompiling = false }
 
         let snapshot = drawing
-        var newRows: [[MathBlock]] = []
+        let pageH = pageHeight
+        var result: [LatexSection] = []
 
-        for (r, row) in InkGrouping.rows(in: snapshot).enumerated() {
-            var blocks: [MathBlock] = []
-            for (c, group) in row.enumerated() {
-                let latex: String
-                if let fixed = corrections[group.strokeKey] {
-                    latex = fixed                       // your edit wins, wherever the ink has moved
-                } else if let known = cache[group.key] {
-                    latex = known
-                } else {
-                    let ink = InkGrouping.ink(for: group.strokeIndices, in: snapshot)
-                    latex = (try? await recognizer.recognize(ink)) ?? #"\text{?}"#
-                    cache[group.key] = latex
+        // Only your own written pages are read, one run at a time: an attachment in between
+        // starts a fresh section.
+        for (n, run) in writtenRuns.enumerated() {
+            let top = CGFloat(run.lowerBound) * pageH
+            let bottom = CGFloat(run.upperBound + 1) * pageH
+            func inside(_ y: CGFloat) -> Bool { y >= top && y < bottom }
+
+            let part = PKDrawing(strokes: snapshot.strokes.filter { inside($0.renderBounds.midY) })
+            var sectionRows: [[MathBlock]] = []
+            for (r, row) in InkGrouping.rows(in: part).enumerated() {
+                var blocks: [MathBlock] = []
+                for (c, group) in row.enumerated() {
+                    let latex: String
+                    if let fixed = corrections[group.strokeKey] {
+                        latex = fixed                       // your edit wins, wherever the ink has moved
+                    } else if let known = cache[group.key] {
+                        latex = known
+                    } else {
+                        let ink = InkGrouping.ink(for: group.strokeIndices, in: part)
+                        latex = (try? await recognizer.recognize(ink)) ?? #"\text{?}"#
+                        cache[group.key] = latex
+                    }
+                    blocks.append(MathBlock(id: "\(n)-\(r)-\(c)", key: group.key, strokeKey: group.strokeKey,
+                                            bounds: group.bounds, latex: latex))
                 }
-                blocks.append(MathBlock(id: "\(r)-\(c)", key: group.key, strokeKey: group.strokeKey,
-                                        bounds: group.bounds, latex: latex))
+                sectionRows.append(blocks)
             }
-            newRows.append(blocks)
+            result.append(LatexSection(id: n + 1, pages: run, rows: sectionRows,
+                                       texts: textBoxes.filter { inside($0.y + 10) },
+                                       images: images.filter { inside($0.imageRect.midY) }))
         }
 
-        rows = newRows
+        sections = result
         rebuildOutputs()
         saveCache()
     }
@@ -232,9 +403,11 @@ final class DrawingStore: ObservableObject {
     /// stays; erase or add a stroke and the model reads the expression fresh.
     func setLatex(_ latex: String, for block: MathBlock) {
         corrections[block.strokeKey] = latex
-        for r in rows.indices {
-            for c in rows[r].indices where rows[r][c].strokeKey == block.strokeKey {
-                rows[r][c].latex = latex
+        for s in sections.indices {
+            for r in sections[s].rows.indices {
+                for c in sections[s].rows[r].indices where sections[s].rows[r][c].strokeKey == block.strokeKey {
+                    sections[s].rows[r][c].latex = latex
+                }
             }
         }
         rebuildOutputs()
@@ -242,8 +415,9 @@ final class DrawingStore: ObservableObject {
     }
 
     private func rebuildOutputs() {
-        latexSource = LaTeXDocument.source(rows: rows, texts: textBoxes, images: images, pageWidth: pageWidth)
-        let pdf = PDFBuilder.render(rows: rows, texts: textBoxes, images: images, pageWidth: pageWidth)
+        let filled = sections.filter { !$0.isEmpty }
+        latexSource = LaTeXDocument.document(sections: filled, pageWidth: pageWidth)
+        let pdf = PDFBuilder.render(sections: filled, pageWidth: pageWidth)
         pdfData = pdf
 
         let tmp = FileManager.default.temporaryDirectory
@@ -256,12 +430,28 @@ final class DrawingStore: ObservableObject {
     // MARK: Saving
 
     /// Waits until you stop writing for half a second, then saves in the background.
-    private func scheduleSave() {
+    /// The library has picked up the latest changes (preview + date).
+    func markClean() { isDirty = false }
+
+    /// Writes any pending changes straight away (used when you leave the note).
+    func saveNow() {
         saveWork?.cancel()
-        let ink = drawing, notes = annotations, texts = textBoxes, pics = images
-        let picsURL = Self.imagesURL
-        let inkURL = Self.drawingURL, notesURL = Self.annotationsURL, textURL = Self.textURL
-        let work = DispatchWorkItem {
+        saveWork = nil
+        if let job = pendingSave {
+            pendingSave = nil
+            job()
+        }
+    }
+    private var pendingSave: (() -> Void)?
+
+    private func scheduleSave() {
+        isDirty = true
+        contentRevision &+= 1
+        saveWork?.cancel()
+        let ink = drawing, notes = annotations, texts = textBoxes, pics = images, pageList = pages
+        let picsURL = self.imagesURL, pageListURL = self.pagesURL
+        let inkURL = self.drawingURL, notesURL = self.annotationsURL, textURL = self.textURL
+        let job: () -> Void = {
             try? ink.dataRepresentation().write(to: inkURL, options: .atomic)
             try? notes.dataRepresentation().write(to: notesURL, options: .atomic)
             if let data = try? JSONEncoder().encode(texts) {
@@ -270,17 +460,22 @@ final class DrawingStore: ObservableObject {
             if let data = try? JSONEncoder().encode(pics) {
                 try? data.write(to: picsURL, options: .atomic)
             }
+            if let data = try? JSONEncoder().encode(pageList) {
+                try? data.write(to: pageListURL, options: .atomic)
+            }
         }
+        pendingSave = job
+        let work = DispatchWorkItem { job() }
         saveWork = work
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     private func saveCache() {
         if let data = try? JSONEncoder().encode(cache) {
-            try? data.write(to: Self.cacheURL, options: .atomic)
+            try? data.write(to: self.cacheURL, options: .atomic)
         }
         if let data = try? JSONEncoder().encode(corrections) {
-            try? data.write(to: Self.correctionsURL, options: .atomic)
+            try? data.write(to: self.correctionsURL, options: .atomic)
         }
     }
 }
