@@ -8,9 +8,9 @@ import SwiftMath   // Swift Package: https://github.com/mgriebling/SwiftMath
 /// One line of the output document, in page order.
 enum DocLine {
     /// A row of handwritten math (centred), with any typed text placed beside it.
-    case math([MathBlock], left: String?, right: String?)
-    /// A typed paragraph on its own line.
-    case text(String)
+    case math([MathBlock], left: StyledText?, right: StyledText?)
+    /// A typed paragraph on its own line (with its fonts and styles).
+    case text(StyledText)
     /// An image (centred) with its caption.
     case figure(ImageBox)
 
@@ -20,7 +20,7 @@ enum DocLine {
     /// - any other text → its own paragraph, in page order
     /// Images are never placed beside math: under the lowest row they overlap, or on their own.
     static func merge(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = []) -> [DocLine] {
-        struct Row { var blocks: [MathBlock]; var rect: CGRect; var left: [(CGFloat, String)] = []; var right: [(CGFloat, String)] = []; var under: [(CGFloat, DocLine)] = [] }
+        struct Row { var blocks: [MathBlock]; var rect: CGRect; var left: [(CGFloat, StyledText)] = []; var right: [(CGFloat, StyledText)] = []; var under: [(CGFloat, DocLine)] = [] }
         var mathRows: [Row] = rows.map { row in
             Row(blocks: row, rect: row.map(\.bounds).reduce(CGRect.null) { $0.union($1) })
         }
@@ -40,8 +40,8 @@ enum DocLine {
         }
 
         for t in texts {
-            let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
+            let text = t.styled.trimmed()
+            guard !text.isBlank else { continue }
             let rect = textRect(t)
 
             // 1. Overlapping strokes → under the lowest row it touches.
@@ -69,8 +69,8 @@ enum DocLine {
             paragraphs.append((rect.minY, .text(text)))
         }
 
-        func joined(_ items: [(CGFloat, String)]) -> String? {
-            items.isEmpty ? nil : items.sorted { $0.0 < $1.0 }.map { $0.1 }.joined(separator: " ")
+        func joined(_ items: [(CGFloat, StyledText)]) -> StyledText? {
+            items.isEmpty ? nil : StyledText.joined(items.sorted { $0.0 < $1.0 }.map { $0.1 })
         }
 
         var items: [(y: CGFloat, order: Int, lines: [DocLine])] = []
@@ -85,7 +85,7 @@ enum DocLine {
 
     /// Where a text box sits on the page (same measurements as the on-page box).
     static func textRect(_ t: TextBox) -> CGRect {
-        let s = NSAttributedString(string: t.text, attributes: [.font: HandwritingPDF.textFont])
+        let s = t.styled.attributed(dark: false)
         let h = s.boundingRect(with: CGSize(width: max(t.width - 10, 10), height: .greatestFiniteMagnitude),
                                options: .usesLineFragmentOrigin, context: nil).height
         return CGRect(x: t.x, y: t.y, width: t.width, height: max(ceil(h) + 16, 44))
@@ -118,7 +118,8 @@ enum LaTeXDocument {
     private static func wrap(_ body: String) -> String {
         """
         \\documentclass{article}
-        \\usepackage{amsmath,amssymb,graphicx}
+        \\usepackage{amsmath,amssymb,graphicx,xcolor}
+        \\usepackage[normalem]{ulem}
         \\begin{document}
 
         \(body)
@@ -135,12 +136,12 @@ enum LaTeXDocument {
             switch line {
             case .math(let row, let left, let right):
                 var parts: [String] = []
-                if let left { parts.append("\\text{" + escape(left) + "}") }
+                if let left { parts.append("\\text{" + left.latex(inMath: true) + "}") }
                 parts += row.map(\.latex)
-                if let right { parts.append("\\text{" + escape(right) + "}") }
+                if let right { parts.append("\\text{" + right.latex(inMath: true) + "}") }
                 return "\\[\n  " + parts.joined(separator: " \\qquad ") + "\n\\]"
             case .text(let text):
-                return escape(text).replacingOccurrences(of: "\n", with: "\n\n")
+                return text.latex()
             case .figure(let img):
                 let fraction = min(1, max(0.1, img.width / max(pageWidth, 1)))
                 var lines = ["\\begin{figure}[h!]",
@@ -198,6 +199,8 @@ enum PDFBuilder {
     static let page = CGRect(x: 0, y: 0, width: 612, height: 792)   // US Letter
     static let margin: CGFloat = 54
     static let fontSize: CGFloat = 20
+    /// Typed text: normal (20 pt on the page) comes out at 13 pt, other sizes in proportion.
+    static let textScale: CGFloat = 13.0 / 20.0
 
     static func render(rows: [[MathBlock]], texts: [TextBox], images: [ImageBox] = [],
                        pageWidth: CGFloat = PageMetrics.defaultWidth) -> Data {
@@ -244,9 +247,7 @@ enum PDFBuilder {
                     y += 22
 
                 case .text(let text):
-                    let s = NSAttributedString(string: text, attributes: [
-                        .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black,
-                    ])
+                    let s = text.attributed(scale: textScale, dark: false)
                     let r = s.boundingRect(with: CGSize(width: page.width - 2 * margin, height: .greatestFiniteMagnitude),
                                            options: .usesLineFragmentOrigin, context: nil).integral
                     if y + r.height > page.height - margin { ctx.beginPage(); y = margin }
@@ -289,10 +290,8 @@ enum PDFBuilder {
     }
 
     /// Plain text that sits on a math line.
-    private static func textItem(_ text: String, maxWidth: CGFloat) -> (size: CGSize, draw: () -> Void) {
-        let s = NSAttributedString(string: text, attributes: [
-            .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black,
-        ])
+    private static func textItem(_ text: StyledText, maxWidth: CGFloat) -> (size: CGSize, draw: () -> Void) {
+        let s = text.attributed(scale: textScale, dark: false, align: .left)
         let size = s.boundingRect(with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
                                   options: .usesLineFragmentOrigin, context: nil).integral.size
         return (size, { s.draw(with: CGRect(origin: .zero, size: size), options: .usesLineFragmentOrigin, context: nil) })
@@ -380,13 +379,68 @@ struct LaTeXView: View {
                         }
                     }
                 }
-                Section("Document") {
-                    Text(store.latexSource)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                }
+                DocumentSection(store: store)
             }
         }
+    }
+}
+
+/// The whole .tex, editable. Your edit is what "Export .tex" shares. The expression rows above
+/// still work (they fix what the model read and stick to the strokes).
+private struct DocumentSection: View {
+    @ObservedObject var store: DrawingStore
+    @State private var text = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        Section {
+            if store.documentOutdated {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Your handwriting changed since you edited this.", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Keep your edited version, or replace it with a fresh one from the handwriting (your edits here are lost).")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Keep my edits") { store.keepDocumentEdit() }
+                            .buttonStyle(.bordered)
+                        Button("Use new version", role: .destructive) { store.resetDocument() }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            TextEditor(text: $text)
+                .font(.system(.footnote, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .scrollDisabled(true)
+                .frame(minHeight: 240)
+                .focused($editing)
+        } header: {
+            HStack {
+                Text(store.documentEdit == nil ? "Document" : "Document · edited")
+                Spacer()
+                if editing {
+                    Button("Done") { editing = false }
+                        .textCase(nil)
+                } else if store.documentEdit != nil {
+                    Button("Revert to generated", role: .destructive) { store.resetDocument() }
+                        .textCase(nil)
+                }
+            }
+        } footer: {
+            Text("Edits here go into Export .tex. The PDF tab is drawn from the handwriting, so it doesn't show them.")
+        }
+        .onAppear { text = store.latexSource }
+        .onChange(of: store.latexSource) { _, new in if !editing { text = new } }
+        .onChange(of: editing) { _, now in if !now { save() } }
+        .onDisappear(perform: save)
+    }
+
+    private func save() {
+        if text != store.latexSource { store.setDocument(text) }
     }
 }
 

@@ -117,7 +117,7 @@ struct PageContent {
         func inside(_ y: CGFloat) -> Bool { y >= r.minY && y < r.maxY }
         return drawing.strokes.contains { inside($0.renderBounds.midY) }
             || annotations.strokes.contains { inside($0.renderBounds.midY) }
-            || texts.contains { inside($0.y + 10) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || texts.contains { inside($0.y + 10) && !$0.styled.isBlank }
             || images.contains { inside($0.imageRect.midY) }
     }
 
@@ -175,11 +175,9 @@ enum HandwritingPDF {
         ink.draw(in: rect)
 
         for t in c.texts {
-            let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            let s = NSAttributedString(string: t.text, attributes: [
-                .font: textFont, .foregroundColor: PenBar.color(t.colorIndex, dark: c.paperDark),
-            ])
+            let styled = t.styled
+            guard !styled.isBlank else { continue }
+            let s = styled.attributed(dark: c.paperDark)
             let h = s.boundingRect(with: CGSize(width: t.width - 10, height: .greatestFiniteMagnitude),
                                    options: .usesLineFragmentOrigin, context: nil).height
             let r = CGRect(x: t.x + 5, y: t.y + 8, width: t.width - 10, height: ceil(h))

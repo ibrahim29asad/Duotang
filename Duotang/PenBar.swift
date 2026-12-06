@@ -14,6 +14,14 @@ final class CanvasController: ObservableObject {
         (canvas as? NotebookCanvas)?.scrollTo(page: k)
     }
 
+    /// Restyles the selected text in the box you're typing in (the whole box if nothing's selected).
+    func styleText(_ change: (inout TextStyle) -> Void) {
+        (canvas as? NotebookCanvas)?.styleFocusedText(change)
+    }
+    func alignText(_ align: TextAlign) {
+        (canvas as? NotebookCanvas)?.styleFocusedText({ _ in }, align: align)
+    }
+
     /// Middle of what's on screen, in page points.
     func visibleCenter() -> CGPoint? {
         guard let c = canvas, c.zoomScale > 0 else { return nil }
@@ -104,6 +112,13 @@ struct PenBar: View {
         let i = min(max(i, 0), colors.count - 1)
         if i == 0 { return dark ? .white : .black }
         return colors[i]
+    }
+    /// "57068C" style hex for LaTeX's \textcolor (nil for Ink, which stays the document's black).
+    static func hex(_ i: Int) -> String? {
+        guard i > 0, i < colors.count else { return nil }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        colors[i].getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
     }
     static func annotationColor(_ i: Int) -> UIColor {
         annotationColors[min(max(i, 0), annotationColors.count - 1)]

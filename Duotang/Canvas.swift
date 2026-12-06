@@ -45,7 +45,8 @@ final class NotebookCanvas: PKCanvasView {
     var onDrawingEdited: ((PKDrawing) -> Void)?
     var onAnnotationsEdited: ((PKDrawing) -> Void)?
     var onTextCreated: ((TextBox) -> Void)?
-    var onTextChanged: ((UUID, String) -> Void)?
+    var onTextChanged: ((UUID, NSAttributedString, TextStyle) -> Void)?
+    var onTextStyle: ((TextStyle, TextAlign) -> Void)?
     var onTextMoved: ((UUID, CGPoint) -> Void)?
     var onTextResized: ((UUID, CGFloat) -> Void)?
     var onImageChanged: ((ImageBox) -> Void)?
@@ -359,9 +360,7 @@ final class NotebookCanvas: PKCanvasView {
         knownText = Dictionary(uniqueKeysWithValues: boxes.map { ($0.id, $0) })
         for b in boxes {
             let v = textViews[b.id] ?? makeBox(b.id)
-            v.apply(text: b.text, color: PenBar.color(b.colorIndex, dark: config?.paperDark ?? true),
-                    origin: CGPoint(x: b.x, y: b.y), width: b.width,
-                    zoom: zoomScale, moveIt: drag == nil)
+            v.apply(b, dark: config?.paperDark ?? true, zoom: zoomScale, moveIt: drag == nil)
             v.setTyping(typing)
             if pendingFocus == b.id {
                 pendingFocus = nil
@@ -372,8 +371,8 @@ final class NotebookCanvas: PKCanvasView {
 
     private func makeBox(_ id: UUID) -> TextBoxView {
         let v = TextBoxView()
-        v.onChange = { [weak self] text in
-            self?.onTextChanged?(id, text)
+        v.onChange = { [weak self] text, typing in
+            self?.onTextChanged?(id, text, typing)
             self?.growIfNeeded()
         }
         v.onMoved = { [weak self] origin in
@@ -389,9 +388,15 @@ final class NotebookCanvas: PKCanvasView {
             return max(80, self.pageWidth - v.pageOrigin.x)
         }
         v.onFocus = { [weak self] focused in self?.onTextFocus?(focused ? id : nil) }
+        v.onSelectionStyle = { [weak self] style, align in self?.onTextStyle?(style, align) }
         textViews[id] = v
         addSubview(v)
         return v
+    }
+
+    /// Format bar: restyle the selection in the box you're typing in (or the whole box).
+    func styleFocusedText(_ change: (inout TextStyle) -> Void, align: TextAlign? = nil) {
+        textViews.values.first { $0.textView.isFirstResponder }?.applyStyle(change, align: align)
     }
 
     // MARK: Images
@@ -857,7 +862,9 @@ final class LassoClipboard {
 /// while you're not typing in it). Laid out in page points × zoom so it scales with the page.
 final class TextBoxView: UIView, UITextViewDelegate {
     let textView = UITextView()
-    var onChange: ((String) -> Void)?
+    var onChange: ((NSAttributedString, TextStyle) -> Void)?   // text + the style you're typing in
+    /// The style under the cursor (or at the start of the selection), for the format bar.
+    var onSelectionStyle: ((TextStyle, TextAlign) -> Void)?
     var onMoved: ((CGPoint) -> Void)?
     var onResized: ((CGFloat) -> Void)?
     var onFocus: ((Bool) -> Void)?
@@ -922,22 +929,114 @@ final class TextBoxView: UIView, UITextViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func apply(text: String, color: UIColor, origin: CGPoint, width: CGFloat, zoom z: CGFloat, moveIt: Bool) {
-        if !textView.isFirstResponder, textView.text != text { textView.text = text }
-        textView.textColor = color
-        if !resizing { pageWidth = width }
-        if moveIt && !dragging { pageOrigin = origin }
+    /// The box as last shown, and how (zoom, paper), so it's only redrawn when something changed.
+    private var shown: TextBox?
+    private var shownZoom: CGFloat = 0
+    private var shownDark: Bool?
+    private var dark = true
+
+    func apply(_ box: TextBox, dark d: Bool, zoom z: CGFloat, moveIt: Bool) {
+        dark = d
+        if !resizing { pageWidth = box.width }
+        if moveIt && !dragging { pageOrigin = CGPoint(x: box.x, y: box.y) }
+        // While you type, the text view is the truth; only zoom or paper changes redraw it.
+        if !textView.isFirstResponder, box != shown { render(box) }
         setZoom(z)
     }
 
     func setZoom(_ z: CGFloat) {
         zoom = z
-        // Same layout as the PDF, scaled: 20 pt font, 8 pt top/bottom inset, 5 pt side padding.
-        let font = HandwritingPDF.textFont.withSize(HandwritingPDF.textFont.pointSize * z)
-        if textView.font?.pointSize != font.pointSize { textView.font = font }
+        if shownZoom != z || shownDark != dark { render(current) }
+        // Same layout as the PDF, scaled: 8 pt top/bottom inset, 5 pt side padding.
         textView.textContainerInset = UIEdgeInsets(top: 8 * z, left: 0, bottom: 8 * z, right: 0)
         textView.textContainer.lineFragmentPadding = 5 * z
         layoutBox()
+    }
+
+    /// The box as it is now in the text view (text and styles).
+    private var current: TextBox {
+        guard var box = shown else { return TextBox(x: 0, y: 0, text: "", colorIndex: 0) }
+        box.update(from: textView.attributedText, typing: typingStyle)
+        return box
+    }
+
+    /// Draws `box` into the text view at the current zoom, keeping the cursor where it was.
+    private func render(_ box: TextBox) {
+        let selection = textView.selectedRange
+        let styled = box.styled
+        textView.attributedText = styled.attributed(scale: zoom, dark: dark, tagged: true)
+        let typing = box.runs?.last?.style ?? box.baseStyle
+        textView.typingAttributes = attributes(for: typing, align: styled.align)
+        if textView.isFirstResponder, NSMaxRange(selection) <= textView.attributedText.length {
+            textView.selectedRange = selection
+        }
+        shown = box
+        shownZoom = zoom
+        shownDark = dark
+    }
+
+    private func attributes(for style: TextStyle, align: TextAlign) -> [NSAttributedString.Key: Any] {
+        StyledText(pieces: [("x", style)], align: align)
+            .attributed(scale: zoom, dark: dark, tagged: true)
+            .attributes(at: 0, effectiveRange: nil)
+    }
+
+    private var typingStyle: TextStyle {
+        (textView.typingAttributes[.duotangStyle] as? StyleTag)?.style ?? shown?.baseStyle ?? TextStyle()
+    }
+
+    private var currentAlign: TextAlign {
+        let p = textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        switch p?.alignment { case .center: return .center; case .right: return .right; default: return .left }
+    }
+
+    /// Changes the style of the selected text, or of the whole box when nothing is selected.
+    func applyStyle(_ change: (inout TextStyle) -> Void, align: TextAlign? = nil) {
+        let text = NSMutableAttributedString(attributedString: textView.attributedText)
+        let selection = textView.selectedRange
+        let range = selection.length > 0 ? selection : NSRange(location: 0, length: text.length)
+        let newAlign = align ?? currentAlign
+        let fallback = shown?.baseStyle ?? TextStyle()
+
+        if range.length > 0 {
+            var pieces: [(NSRange, TextStyle)] = []
+            text.enumerateAttribute(.duotangStyle, in: range) { value, r, _ in
+                var st = (value as? StyleTag)?.style ?? fallback
+                change(&st)
+                pieces.append((r, st))
+            }
+            for (r, st) in pieces { text.setAttributes(attributes(for: st, align: newAlign), range: r) }
+            if align != nil {   // alignment is for the whole box
+                let para = NSMutableParagraphStyle()
+                para.alignment = newAlign.nsAlignment
+                text.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: text.length))
+            }
+            textView.attributedText = text
+            textView.selectedRange = selection
+        }
+        var typing = (textView.typingAttributes[.duotangStyle] as? StyleTag)?.style ?? fallback
+        change(&typing)
+        textView.typingAttributes = attributes(for: typing, align: newAlign)
+
+        layoutBox()
+        var box = shown ?? TextBox(x: 0, y: 0, text: "", colorIndex: 0)
+        box.update(from: textView.attributedText, typing: typing)
+        if align != nil { box.align = newAlign }
+        shown = box
+        onChange?(textView.attributedText, typing)
+        reportStyle()
+    }
+
+    private func reportStyle() {
+        let style: TextStyle
+        let sel = textView.selectedRange
+        if sel.length > 0, sel.location < textView.attributedText.length,
+           let tag = textView.attributedText.attribute(.duotangStyle, at: sel.location, effectiveRange: nil) as? StyleTag {
+            style = tag.style
+        } else {
+            style = (textView.typingAttributes[.duotangStyle] as? StyleTag)?.style ?? shown?.baseStyle ?? TextStyle()
+        }
+        onSelectionStyle?(style, currentAlign)
     }
 
     func setTyping(_ typing: Bool) {
@@ -1009,10 +1108,15 @@ final class TextBoxView: UIView, UITextViewDelegate {
     func textViewDidBeginEditing(_ tv: UITextView) {
         bodyPan.isEnabled = false
         onFocus?(true)
+        reportStyle()
     }
     func textViewDidChange(_ tv: UITextView) {
         layoutBox()
-        onChange?(tv.text)
+        shown = current
+        onChange?(tv.attributedText, typingStyle)
+    }
+    func textViewDidChangeSelection(_ tv: UITextView) {
+        if tv.isFirstResponder { reportStyle() }
     }
     func textViewDidEndEditing(_ tv: UITextView) {
         bodyPan.isEnabled = isUserInteractionEnabled
@@ -1040,6 +1144,7 @@ struct ScrollingCanvas: UIViewRepresentable {
     var attachmentFolder: URL
     var controller: CanvasController
     var onTextFocus: (UUID?) -> Void
+    var onTextStyle: (TextStyle, TextAlign) -> Void = { _, _ in }
     var onVisiblePage: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1060,9 +1165,9 @@ struct ScrollingCanvas: UIViewRepresentable {
         canvas.onDrawingEdited = { [weak co] d in co?.parent.drawing = d }
         canvas.onAnnotationsEdited = { [weak co] d in co?.parent.annotations = d }
         canvas.onTextCreated = { [weak co] box in co?.parent.textBoxes.append(box) }
-        canvas.onTextChanged = { [weak co] id, text in
+        canvas.onTextChanged = { [weak co] id, text, typing in
             guard let co, let i = co.parent.textBoxes.firstIndex(where: { $0.id == id }) else { return }
-            co.parent.textBoxes[i].text = text
+            co.parent.textBoxes[i].update(from: text, typing: typing)
         }
         canvas.onTextMoved = { [weak co] id, origin in
             guard let co, let i = co.parent.textBoxes.firstIndex(where: { $0.id == id }) else { return }
@@ -1085,6 +1190,9 @@ struct ScrollingCanvas: UIViewRepresentable {
             DispatchQueue.main.async { co?.parent.onVisiblePage(k) }
         }
         canvas.onTextDeleted = { [weak co] id in co?.parent.textBoxes.removeAll { $0.id == id } }
+        canvas.onTextStyle = { [weak co] style, align in
+            DispatchQueue.main.async { co?.parent.onTextStyle(style, align) }
+        }
         canvas.onTextFocus = { [weak co] id in
             DispatchQueue.main.async { co?.parent.onTextFocus(id) }   // may fire during a SwiftUI update
         }

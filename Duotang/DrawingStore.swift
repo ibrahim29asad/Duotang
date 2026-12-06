@@ -20,6 +20,9 @@ struct TextBox: Codable, Identifiable, Equatable {
     var width: CGFloat = 360
     var text = ""
     var colorIndex: Int
+    /// Fonts and styles, in order along the text (nil = all in the plain style). See TextStyle.swift.
+    var runs: [TextRun]? = nil
+    var align: TextAlign? = nil
 }
 
 /// One run of your own written pages. Each run is its own LaTeX section: an attachment in
@@ -33,7 +36,7 @@ struct LatexSection: Identifiable {
 
     var isEmpty: Bool {
         rows.isEmpty && images.isEmpty
-            && texts.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            && texts.allSatisfy { $0.styled.isBlank }
     }
     var title: String {
         pages.count == 1
@@ -54,6 +57,8 @@ final class DrawingStore: ObservableObject {
         static let images = "images.json"
         static let pages = "pages.json"
         static let attachments = "attachments"
+        static let document = "document.tex"            // your edited Document, if you edited it
+        static let documentBase = "document-base.tex"   // what was generated when you last edited
         static let all = [drawing, cache, corrections, annotations, text, images]
     }
 
@@ -114,14 +119,25 @@ final class DrawingStore: ObservableObject {
     @Published private(set) var inkRevision = 0
 
     var hasText: Bool {
-        textBoxes.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        textBoxes.contains { !$0.styled.isBlank }
     }
 
     /// LaTeX sections (one per run of written pages), filled in by `compile()`.
     @Published private(set) var sections: [LatexSection] = []
     /// Every expression, all sections, in reading order.
     var rows: [[MathBlock]] { sections.flatMap(\.rows) }
+    /// The .tex that's shown and exported: your edited Document if you edited it, else generated.
     @Published private(set) var latexSource = ""
+    /// What the app makes from the handwriting.
+    @Published private(set) var generatedSource = ""
+    /// Your own edit of the whole Document (nil = not edited).
+    @Published private(set) var documentEdit: String?
+    /// The generated source at the time of your edit (or when you chose to keep it).
+    @Published private(set) var documentBase: String?
+    /// You edited the Document, and the handwriting has changed since.
+    var documentOutdated: Bool {
+        documentEdit != nil && documentBase != nil && documentBase != generatedSource && !generatedSource.isEmpty
+    }
     @Published private(set) var pdfData: Data?
     @Published private(set) var isCompiling = false
     @Published private(set) var texURL: URL?
@@ -183,6 +199,9 @@ final class DrawingStore: ObservableObject {
         } else {
             corrections = [:]
         }
+
+        documentEdit = try? String(contentsOf: directory.appendingPathComponent(Files.document), encoding: .utf8)
+        documentBase = try? String(contentsOf: directory.appendingPathComponent(Files.documentBase), encoding: .utf8)
 
         if let model = CoreMLMathRecognizer() {
             recognizer = model
@@ -348,7 +367,7 @@ final class DrawingStore: ObservableObject {
     }
 
     func removeEmptyTextBoxes() {
-        let kept = textBoxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let kept = textBoxes.filter { !$0.styled.isBlank }
         if kept.count != textBoxes.count { textBoxes = kept }
     }
 
@@ -416,15 +435,62 @@ final class DrawingStore: ObservableObject {
 
     private func rebuildOutputs() {
         let filled = sections.filter { !$0.isEmpty }
-        latexSource = LaTeXDocument.document(sections: filled, pageWidth: pageWidth)
+        generatedSource = LaTeXDocument.document(sections: filled, pageWidth: pageWidth)
+        if documentEdit != nil && documentBase == nil { documentBase = generatedSource }
         let pdf = PDFBuilder.render(sections: filled, pageWidth: pageWidth)
         pdfData = pdf
-
-        let tmp = FileManager.default.temporaryDirectory
-        let tex = tmp.appendingPathComponent("Notebook.tex")
-        let pdfFile = tmp.appendingPathComponent("Notebook.pdf")
-        texURL = (try? latexSource.write(to: tex, atomically: true, encoding: .utf8)) != nil ? tex : nil
+        let pdfFile = FileManager.default.temporaryDirectory.appendingPathComponent("Notebook.pdf")
         pdfURL = (try? pdf.write(to: pdfFile, options: .atomic)) != nil ? pdfFile : nil
+        refreshTeX()
+    }
+
+    /// Shown / exported .tex: your edit wins over the generated one.
+    private func refreshTeX() {
+        latexSource = documentEdit ?? generatedSource
+        let tex = FileManager.default.temporaryDirectory.appendingPathComponent("Notebook.tex")
+        texURL = (try? latexSource.write(to: tex, atomically: true, encoding: .utf8)) != nil ? tex : nil
+    }
+
+    // MARK: Editing the whole Document
+
+    /// Saves your edit of the Document. Editing it back to exactly the generated text drops the edit.
+    func setDocument(_ text: String) {
+        if text == generatedSource {
+            documentEdit = nil
+            documentBase = nil
+        } else {
+            documentEdit = text
+            documentBase = generatedSource
+        }
+        refreshTeX()
+        saveDocument()
+    }
+
+    /// Handwriting changed after your edit: keep your version (and stop asking until it changes again).
+    func keepDocumentEdit() {
+        documentBase = generatedSource
+        saveDocument()
+    }
+
+    /// Throw your edit away and go back to what's generated from the handwriting.
+    func resetDocument() {
+        documentEdit = nil
+        documentBase = nil
+        refreshTeX()
+        saveDocument()
+    }
+
+    private func saveDocument() {
+        let edit = directory.appendingPathComponent(Files.document)
+        let base = directory.appendingPathComponent(Files.documentBase)
+        if let documentEdit, let documentBase {
+            try? documentEdit.write(to: edit, atomically: true, encoding: .utf8)
+            try? documentBase.write(to: base, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(at: edit)
+            try? FileManager.default.removeItem(at: base)
+        }
+        isDirty = true
     }
 
     // MARK: Saving

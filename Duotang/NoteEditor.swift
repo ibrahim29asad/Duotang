@@ -35,6 +35,8 @@ struct NoteEditor: View {
     @State private var boxSelect = false
     @State private var tool: InkTool = .pen
     @State private var focusedText: UUID?
+    @State private var textStyle = TextStyle()       // under the cursor, for the format bar
+    @State private var textAlign: TextAlign = .left
     @State private var barDrag: CGSize = .zero
     @State private var photoItem: PhotosPickerItem?
     @State private var importingImage = false
@@ -163,12 +165,21 @@ struct NoteEditor: View {
                                 focusedText = id
                                 if id == nil { store.removeEmptyTextBoxes() }
                             },
+                            onTextStyle: { textStyle = $0; textAlign = $1 },
                             onVisiblePage: { currentPage = $0 })
                 .background(Color(uiColor: HandwritingPDF.paperColor(dark: paperDark)).ignoresSafeArea())
                 .ignoresSafeArea(edges: .bottom)
 
             penBar
+
+            if focusedText != nil {
+                TextFormatBar(style: textStyle, align: textAlign, controller: canvasController)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
+        .animation(.easeOut(duration: 0.2), value: focusedText != nil)
     }
 
     /// The tool bar, snapped to whichever edge it was last dragged to.
@@ -183,10 +194,8 @@ struct NoteEditor: View {
                    vertical: edge.isVertical,
                    controller: canvasController,
                    onColorPicked: { i in
-                       // Recolour the text box you're typing in.
-                       if let id = focusedText, let k = store.textBoxes.firstIndex(where: { $0.id == id }) {
-                           store.textBoxes[k].colorIndex = i
-                       }
+                       // Recolour the selected text (or the whole box) you're typing in.
+                       if focusedText != nil { canvasController.styleText { $0.color = i } }
                    },
                    onDrag: { barDrag = $0 },
                    onDragEnd: { translation in
